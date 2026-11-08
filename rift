@@ -1,0 +1,557 @@
+#!/usr/bin/env bash
+if ((BASH_VERSINFO[0] < 4)); then echo "rift: needs bash 4 or newer (this is bash $BASH_VERSION; on macOS: brew install bash)" >&2; exit 1; fi
+# rift: review changes with fzf and delta.
+#   In a git repo: every changed file (working tree against HEAD, new files
+#   included), or only the unstaged or the staged changes (M-s).
+#   With two files: their diff.
+#
+# fzf calls this script back: __rows, __preview, __key NAME, __footer, __header,
+# __full, __edit, and __watch runs beside fzf to refresh the list as files change.
+# State lives in $RIFT_STATE, a temp dir removed on exit:
+#   mode            all | unstaged | staged, or plain (two files)
+#   root base       the repo's top folder; what "all" compares to (HEAD, or the empty tree)
+#   paths delta     NUL-separated: pathspecs to limit the diff; delta options given after --
+#   plain           NUL-separated: the two files of plain mode
+#   file sbs nonum wrap up help   present = that toggle is on
+#   summary         "files added removed" of the last list (for the header)
+#   fzf.sock        fzf's socket; the watcher posts reloads to it
+
+set -o pipefail
+
+if [[ -n ${RIFT_SELF:-} ]]; then SELF=$RIFT_SELF
+else
+    SELF=${BASH_SOURCE[0]}
+    while [[ -L $SELF ]]; do
+        d=$(cd -P "$(dirname "$SELF")" && pwd) SELF=$(readlink "$SELF")
+        [[ $SELF == /* ]] || SELF=$d/$SELF
+    done
+    SELF=$(cd -P "$(dirname "$SELF")" && pwd)/$(basename "$SELF")
+fi
+S=${RIFT_STATE:-}
+E=$'\e'
+B="${E}[1m" D="${E}[2m" G="${E}[32m" R="${E}[31m" Y="${E}[33m" C="${E}[36m" M="${E}[35m" O="${E}[0m"
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+q=$(printf %q "$SELF")
+
+die() { printf 'rift: %s\n' "$*" >&2; exit 1; }
+
+show_help() {
+    cat << 'EOF'
+Usage: rift [options] [paths...] [-- delta options]
+
+Inside a git repo, lists every changed file: the working tree against HEAD,
+with new (untracked) files. Paths limit the list to those files or folders.
+With two files (or --no-git), shows the diff of those two files instead.
+
+Options:
+  --unstaged     Start with only the unstaged changes (working tree vs index)
+  --staged       Start with only the staged changes (index vs HEAD)
+  --git          Always treat paths as git paths, even two files
+  --no-git       Compare the two files given, inside a repo or not
+  -h, --help     Show help
+  -- ARGS        Pass the rest to delta (e.g. -- --syntax-theme=Nord)
+
+Keys:
+  Enter       Print the selected files (or the current one) and exit
+  Alt-Enter   Print the selected files as JSON (status, lines added/removed) and exit
+  Tab         Select the file and move down (Shift-Tab: and move up)
+  Ctrl-E      Open the file in $EDITOR at its first change
+  Ctrl-O      Show the diff full screen (q goes back)
+  Ctrl-R      Reload the list (it also reloads by itself when files change)
+  Alt-S       Next set of changes: all, unstaged, staged
+  Alt-F       Preview the file itself instead of its diff (and back)
+  Alt-D       Side by side or unified diff
+  Alt-N       Line numbers on or off
+  Alt-W       Wrap long lines on or off
+  Alt-O       Preview on the right or on top
+  Ctrl-D      Scroll the preview down (Ctrl-U: up)
+  Ctrl-P      Hide or show the preview
+  Alt-/  F1   Show these keys in the preview (again: back)
+  Esc         Exit
+  Typing fuzzy-filters the list by status and path.
+EOF
+}
+
+# ---------------------------------------------------------------- state
+
+load_state() {
+    MODE=$(< "$S/mode") ROOT=$(< "$S/root") BASE=$(< "$S/base")
+    mapfile -d '' -t PATHSPEC < "$S/paths"
+    mapfile -d '' -t DELTA_USER < "$S/delta"
+    mapfile -d '' -t PLAIN < "$S/plain"
+}
+on() { [[ -e $S/$1 ]]; }
+flip() { if on "$1"; then rm -f "$S/$1"; else : > "$S/$1"; fi; }
+
+mode_label() {
+    case $1 in
+        all) if [[ $BASE == "$EMPTY_TREE" ]]; then printf 'all changes (no commits yet)'; else printf 'all changes'; fi ;;
+        unstaged) printf 'unstaged' ;;
+        staged) printf 'staged' ;;
+        plain) printf 'two files' ;;
+    esac
+}
+next_mode() { case $1 in all) echo unstaged ;; unstaged) echo staged ;; *) echo all ;; esac; }
+
+# ---------------------------------------------------------------- rows
+
+# One row per changed file. Fields are joined by NUL + ':' (a path can't hold a
+# NUL): new path, old path (renames), status, added, removed, then what's shown.
+emit() { # NEW OLD ST ADD DEL SHOWN
+    printf '%s\0:%s\0:%s\0:%s\0:%s\0:%s\n' "$@"
+}
+st_color() { # ST -> SC
+    case $1 in
+        M | T) SC=$Y ;; A) SC=$G ;; D) SC=$R ;; R | C) SC=$C ;; '?') SC=$M ;; U) SC=$B$R ;; *) SC='' ;;
+    esac
+}
+# Line counts of new files, read NUL-separated on stdin; prints "COUNT\0" for each,
+# or "-\0" for a binary file (as git's numstat does).
+count_lines() {
+    perl -e '
+        local $/ = "\0";
+        while (my $p = <STDIN>) {
+            chomp $p;
+            my $n = 0;
+            if (-f $p && -s _ && -B _) { print "-\0"; next; }
+            if (-f $p && -s _ < 20_000_000 && open(my $f, "<", $p)) { local $/ = "\n"; $n++ while <$f>; }
+            print "$n\0";
+        }'
+}
+
+rows() {
+    load_state
+    local -a order=() old=() st=() add=() del=()
+    if [[ $MODE == plain ]]; then
+        local a=${PLAIN[0]} b=${PLAIN[1]} n
+        n=$(git diff --no-index --no-ext-diff --numstat -- "$a" "$b" 2> /dev/null | head -n 1)
+        order=("${b#"$ROOT"/}") old=("${a#"$ROOT"/}") st=(M)
+        add=("$(cut -f1 <<< "$n")") del=("$(cut -f2 <<< "$n")")
+        [[ -n $n ]] || { add=(0) del=(0); }
+    else
+        local -A at=()
+        local spec=() s o n rec a d p i
+        case $MODE in all) spec=("$BASE") ;; staged) spec=(--cached) ;; unstaged) spec=() ;; esac
+        while IFS= read -r -d '' s; do
+            case $s in
+                R* | C*) IFS= read -r -d '' o; IFS= read -r -d '' n ;;
+                *) o=''; IFS= read -r -d '' n ;;
+            esac
+            at[$n]=${#order[@]}
+            order+=("$n") old+=("$o") st+=("${s:0:1}") add+=('') del+=('')
+        done < <(git -c core.quotePath=false diff "${spec[@]}" --no-ext-diff --name-status -z -M -- "${PATHSPEC[@]}" 2> /dev/null)
+        while IFS= read -r -d '' rec; do
+            a=${rec%%$'\t'*} rec=${rec#*$'\t'} d=${rec%%$'\t'*} p=${rec#*$'\t'}
+            if [[ -z $p ]]; then IFS= read -r -d '' o; IFS= read -r -d '' p; fi
+            [[ -n ${at[$p]:-} ]] || continue
+            i=${at[$p]}
+            add[i]=$a del[i]=$d
+        done < <(git -c core.quotePath=false diff "${spec[@]}" --no-ext-diff --numstat -z -M -- "${PATHSPEC[@]}" 2> /dev/null)
+        if [[ $MODE != staged ]]; then
+            local -a new=() counts=()
+            mapfile -d '' -t new < <(git ls-files --others --exclude-standard -z -- "${PATHSPEC[@]}" 2> /dev/null)
+            if ((${#new[@]})); then
+                mapfile -d '' -t counts < <(printf '%s\0' "${new[@]}" | count_lines)
+                for i in "${!new[@]}"; do
+                    order+=("${new[i]}") old+=('') st+=('?') add+=("${counts[i]:-0}") del+=(0)
+                done
+            fi
+        fi
+    fi
+    # Paths are padded to the longest (up to 60 columns) so the counts line up.
+    local w=0 len files=${#order[@]} ta=0 td=0 j
+    for j in "${!order[@]}"; do
+        len=${#order[j]}
+        [[ -n ${old[j]} ]] && len=$((len + 3 + ${#old[j]}))
+        ((len > w)) && w=$len
+    done
+    ((w > 60)) && w=60
+    for j in "${!order[@]}"; do
+        local path=${order[j]} dir='' base shown counts='' pad padstr
+        [[ $path == */* ]] && dir=${path%/*}/
+        base=${path##*/}
+        st_color "${st[j]}"
+        shown="$SC${st[j]}$O  $D$dir$O$base"
+        len=${#path}
+        [[ -n ${old[j]} ]] && { shown+=" $D← ${old[j]}$O"; len=$((len + 3 + ${#old[j]})); }
+        pad=$((w - len)); ((pad < 0)) && pad=0
+        printf -v padstr '%*s' "$pad" ''
+        if [[ ${add[j]} == - ]]; then counts="${D}binary$O"
+        else
+            [[ ${add[j]:-0} != 0 ]] && counts+="$G+${add[j]}$O"
+            [[ ${del[j]:-0} != 0 ]] && counts+="${counts:+ }$R−${del[j]}$O"
+            ta=$((ta + ${add[j]:-0})) td=$((td + ${del[j]:-0}))
+        fi
+        emit "$path" "${old[j]}" "${st[j]}" "${add[j]}" "${del[j]}" "$shown$padstr  $counts"
+    done
+    printf '%s %s %s' "$files" "$ta" "$td" > "$S/summary"
+}
+
+header() {
+    load_state
+    local files=0 ta=0 td=0 where branch
+    [[ -s $S/summary ]] && read -r files ta td < "$S/summary"
+    if [[ $MODE == plain ]]; then
+        where="${PLAIN[0]#"$ROOT"/} ↔ ${PLAIN[1]#"$ROOT"/}"
+    else
+        branch=$(git symbolic-ref --short -q HEAD 2> /dev/null || git rev-parse --short -q HEAD 2> /dev/null)
+        where="${ROOT##*/}${branch:+ · $branch}"
+    fi
+    printf '%srift%s · %s\n%s' "$B" "$O" "$where" "$(mode_label "$MODE")"
+    [[ $MODE == plain ]] || printf ' · %s %s' "$files" "$([[ $files == 1 ]] && echo file || echo files)"
+    ((ta)) && printf '  %s+%s%s' "$G" "$ta" "$O"
+    ((td)) && printf ' %s−%s%s' "$R" "$td" "$O"
+    printf '\n'
+}
+
+# ---------------------------------------------------------------- the box of keys
+
+KS=() BOX=''
+kk() { KS+=("$B$1:$O $2"); }
+kl() {
+    local k s=''
+    for k in "${KS[@]}"; do s+="${s:+    }$k"; done
+    BOX+="$s"$'\n'
+    KS=()
+}
+footer() {
+    load_state
+    kk ^e edit; kk ^o full_screen; kk ^r reload; kl
+    [[ $MODE != plain ]] && kk M-s "show_$(next_mode "$MODE")"
+    if on file; then kk M-f show_diff; else kk M-f show_file; fi
+    kl
+    if on sbs; then kk M-d unified; else kk M-d side_by_side; fi
+    if on up; then kk M-o preview_right; else kk M-o preview_top; fi
+    kl
+    kk ^d preview_down; kk ^u preview_up; kl
+    if on wrap; then kk M-w wrap_off; else kk M-w wrap; fi
+    if on nonum; then kk M-n numbers; else kk M-n numbers_off; fi
+    if on help; then kk M-/ hide_keys; else kk M-/ keys; fi
+    kl
+    printf '%s' "${BOX%$'\n'}"
+}
+
+# ---------------------------------------------------------------- diffs
+
+# The diff of one row as git prints it (no color). EXTRA: more git diff options.
+diff_of() { # NEW OLD ST [EXTRA...]
+    local new=$1 old=$2 st=$3
+    shift 3
+    local g=(git -c core.quotePath=false)
+    case $MODE in
+        plain) "${g[@]}" diff --no-index --no-ext-diff --no-color "$@" -- "$old" "$new" ;;
+        staged) "${g[@]}" diff --cached --no-ext-diff --no-color -M "$@" -- ${old:+"$old"} "$new" ;;
+        *) if [[ $st == '?' ]]; then
+               "${g[@]}" diff --no-index --no-ext-diff --no-color "$@" -- /dev/null "$new"
+           elif [[ $MODE == unstaged ]]; then
+               "${g[@]}" diff --no-ext-diff --no-color -M "$@" -- ${old:+"$old"} "$new"
+           else
+               "${g[@]}" diff "$BASE" --no-ext-diff --no-color -M "$@" -- ${old:+"$old"} "$new"
+           fi ;;
+    esac
+}
+
+# delta's options, without the ones given after -- (delta rejects an option given twice).
+user_has() { local a; for a in "${DELTA_USER[@]}"; do [[ $a == "$1" || $a == "$1="* ]] && return 0; done; return 1; }
+delta_opts() { # WIDTH
+    DOPTS=(--width="$1" --max-line-length=0)
+    local o
+    if ! on nonum; then
+        for o in --line-numbers --line-numbers-left-format='{nm:>4} ' --line-numbers-right-format='{np:>4} │ ' \
+                 --line-numbers-minus-style=red --line-numbers-plus-style=green --line-numbers-zero-style=dim; do
+            user_has "${o%%=*}" || DOPTS+=("$o")
+        done
+    fi
+    if on sbs; then
+        DOPTS+=(--side-by-side)
+        user_has --wrap-max-lines || DOPTS+=(--wrap-max-lines="$(on wrap && echo unlimited || echo 0)")
+    fi
+    for o in --file-style=bold --file-decoration-style=box --file-modified-label= --hunk-header-decoration-style=none \
+             '--minus-style=syntax "#3f2121"' '--minus-emph-style=syntax "#7a2e2e"' \
+             '--plus-style=syntax "#1f3324"' '--plus-emph-style=syntax "#2f6b3a"' --zero-style=syntax; do
+        user_has "${o%%=*}" || DOPTS+=("$o")
+    done
+    DOPTS+=("${DELTA_USER[@]}")
+}
+
+# wrap_lines INDENT: wrap stdin (ANSI colored) at WIDTH columns. Continuation lines
+# start with INDENT and keep the colors that were on. delta can't wrap its unified
+# view, so rift does it (as orcalink-ui does).
+wrap_lines() { # WIDTH INDENT
+    perl -CSDA -e '
+        my ($w, $ind) = @ARGV;
+        my $indw = length($ind =~ s/\e\[[0-9;]*m//gr);
+        $w = 80 if $w < 20;
+        while (my $l = <STDIN>) {
+            chomp $l;
+            my ($vis, $sgr, $out) = (0, "", "");
+            for my $t (split /(\e\[[0-9;]*[A-Za-z])/, $l) {
+                next if $t eq "";
+                if ($t =~ /^\e\[/) {
+                    $out .= $t;
+                    if ($t =~ /m$/) { $sgr = ($t =~ /^\e\[0?m$/) ? "" : $sgr . $t; }
+                    next;
+                }
+                for my $ch (split //, $t) {
+                    if ($vis >= $w) { $out .= "\e[0K\e[0m\n" . $ind . $sgr; $vis = $indw; }
+                    $out .= $ch; $vis++;
+                }
+            }
+            print "$out\n";
+        }' "$1" "$2"
+}
+
+show_diff() { # WIDTH NEW OLD ST
+    local w=$1
+    shift
+    delta_opts "$w"
+    diff_of "$@" | delta --paging=never "${DOPTS[@]}" 2> /dev/null | {
+        if on wrap && ! on sbs; then
+            if on nonum; then wrap_lines "$w" ''; else wrap_lines "$w" "$D          │ $O"; fi
+        else cat; fi
+    }
+}
+
+show_file() { # WIDTH NEW OLD ST
+    local w=$1 new=$2 st=$4 style=header,grid,numbers wrap=never
+    on nonum && style=header,grid
+    on wrap && wrap=character
+    local bat=(bat --color=always --paging=never --style="$style" --wrap="$wrap" --terminal-width="$w")
+    if [[ $st == D ]]; then
+        local from=$BASE
+        [[ $MODE == unstaged ]] && from=''
+        git show "$from:$new" 2> /dev/null | "${bat[@]}" --file-name "$new (deleted)"
+    elif [[ $MODE == staged ]]; then
+        git show ":$new" 2> /dev/null | "${bat[@]}" --file-name "$new (staged)"
+    else
+        "${bat[@]}" -- "$new" 2> /dev/null || cat -- "$new"
+    fi
+}
+
+preview() { # NEW OLD ST
+    load_state
+    local w=${FZF_PREVIEW_COLUMNS:-100}
+    if on help; then show_help | sed -n '/^Keys:/,$p'; return 0; fi
+    if [[ -z ${1:-} ]]; then
+        printf '\n  No changes'
+        [[ $MODE != plain ]] && printf ' (%s)' "$(mode_label "$MODE")"
+        [[ $MODE == all ]] || [[ $MODE == plain ]] || printf '\n  M-s shows the %s changes' "$(next_mode "$MODE")"
+        printf '\n'
+        return 0
+    fi
+    if on file; then show_file "$w" "$@"; else show_diff "$w" "$@"; fi
+}
+
+full() { # NEW OLD ST
+    load_state
+    [[ -n ${1:-} ]] || return 0
+    delta_opts "${COLUMNS:-$(tput cols 2> /dev/null || echo 100)}"
+    diff_of "$@" | delta --paging=always "${DOPTS[@]}"
+}
+
+# The first changed line of NEW, for the editor.
+first_line() { # NEW OLD ST
+    [[ $3 == '?' || $3 == A ]] && { echo 1; return; }
+    local h
+    h=$(diff_of "$1" "$2" "$3" -U0 2> /dev/null | grep -m 1 '^@@')
+    if [[ $h =~ \+([0-9]+) ]]; then
+        local n=${BASH_REMATCH[1]}
+        ((n == 0)) && n=1
+        echo "$n"
+    else echo 1; fi
+}
+
+edit() { # NEW OLD ST
+    load_state
+    local ed line
+    read -r -a ed <<< "${EDITOR:-vim}"
+    line=$(first_line "$@")
+    "${ed[@]}" "$1" "+$line"
+}
+
+# ---------------------------------------------------------------- keys
+
+# Prints the fzf actions for a key; toggles flip a state file first.
+key() { # NAME [NEW OLD ST]
+    load_state
+    local f="transform-footer($q __footer)"
+    case $1 in
+        mode)
+            [[ $MODE == plain ]] && return 0
+            next_mode "$MODE" > "$S/mode"
+            printf '%s+reload-sync(%s __rows)' "$f" "$q" ;;
+        file | sbs | nonum | wrap | help)
+            flip "$1"
+            printf '%s+refresh-preview' "$f" ;;
+        layout)
+            flip up
+            if on up; then printf '%s+change-preview-window(up,60%%,border-rounded)' "$f"
+            else printf '%s+change-preview-window(right,60%%,border-rounded)' "$f"; fi ;;
+        edit)
+            [[ -n ${2:-} ]] || return 0
+            if [[ $4 == D ]]; then printf 'change-footer-label( deleted: nothing to edit )'; return 0; fi
+            [[ $MODE == staged ]] && printf 'change-footer-label( editing the working tree copy )+'
+            printf 'execute(%s __edit {1} {2} {3})+reload-sync(%s __rows)' "$q" "$q" ;;
+        full)
+            [[ -n ${2:-} ]] || return 0
+            printf 'execute(%s __full {1} {2} {3})' "$q" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- live refresh
+
+# What the list depends on: HEAD, each changed file's status, size and time.
+signature() {
+    if [[ $MODE == plain ]]; then
+        perl -e 'print join(",", (stat $_)[7, 9]), "\n" for @ARGV' -- "${PLAIN[@]}"
+        return
+    fi
+    {
+        git rev-parse -q --verify HEAD 2> /dev/null
+        git --no-optional-locks status --porcelain=v2 -z --untracked-files=all -- "${PATHSPEC[@]}" 2> /dev/null | perl -e '
+            local $/ = "\0";
+            my @recs = <STDIN>;
+            chomp @recs;
+            for (my $i = 0; $i < @recs; $i++) {
+                my $r = $recs[$i];
+                my ($t) = $r =~ /^(\S)/;
+                my %skip = ("1" => 8, "2" => 9, "u" => 10, "?" => 1, "!" => 1);
+                next unless defined $t && exists $skip{$t};
+                my @f = split / /, $r, $skip{$t} + 1;
+                my $p = $f[-1];
+                $i++ if $t eq "2";
+                my @s = stat $p;
+                print "$r ", (@s ? "$s[7] $s[9]" : "gone"), "\n";
+            }'
+    } | cksum
+}
+
+watch() {
+    load_state
+    command -v curl > /dev/null || exit 0
+    local last cur
+    last=$(signature)
+    while sleep 1.5; do
+        [[ -d $S ]] || exit 0
+        [[ -S $S/fzf.sock ]] || continue
+        cur=$(signature) || continue
+        [[ $cur == "$last" ]] && continue
+        curl -sf --max-time 2 --unix-socket "$S/fzf.sock" http -d "reload-sync($q __rows)+refresh-preview" > /dev/null 2>&1 && last=$cur
+    done
+}
+
+# ---------------------------------------------------------------- main
+
+# Paths printed relative to where rift was started.
+relative() { # ROOT CWD PATHS... (NUL-separated on stdin)
+    perl -MFile::Spec -e '
+        my ($root, $cwd) = @ARGV;
+        local $/ = "\0";
+        while (my $p = <STDIN>) { chomp $p; print File::Spec->abs2rel("$root/$p", $cwd), "\n"; }' "$1" "$2"
+}
+
+main() {
+    local start=all force='' args=() delta=() a
+    while (($#)); do
+        case $1 in
+            -h | --help) show_help; exit 0 ;;
+            --staged) start=staged ;;
+            --unstaged) start=unstaged ;;
+            --git) force=git ;;
+            --no-git) force=plain ;;
+            --) shift; delta=("$@"); break ;;
+            -*) die "unknown option '$1' (see --help)" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    for a in git fzf delta bat jq perl; do command -v "$a" > /dev/null || die "$a is not installed"; done
+    local cwd=$PWD root='' mode base='' plain=()
+    root=$(git rev-parse --show-toplevel 2> /dev/null) || root=''
+    if [[ $force == plain ]] || [[ $force != git && ${#args[@]} == 2 && -f ${args[0]} && -f ${args[1]} ]] || [[ -z $root && ${#args[@]} == 2 ]]; then
+        ((${#args[@]} == 2)) || die "give two files to compare"
+        for a in "${args[@]}"; do [[ -f $a ]] || die "not a file: $a"; done
+        mode=plain
+        plain=("$(cd "$(dirname "${args[0]}")" && pwd)/$(basename "${args[0]}")" "$(cd "$(dirname "${args[1]}")" && pwd)/$(basename "${args[1]}")")
+        root=$cwd
+    else
+        [[ -n $root ]] || die "not inside a git repository (give two files to compare them)"
+        mode=$start
+        base=HEAD
+        git rev-parse -q --verify HEAD > /dev/null 2>&1 || base=$EMPTY_TREE
+        # Pathspecs as absolute paths, so they still work from the repo's top.
+        local i
+        for i in "${!args[@]}"; do
+            a=${args[i]}
+            if [[ -d $a ]]; then args[i]=$(cd "$a" && pwd)
+            elif [[ $a != /* ]]; then args[i]=$cwd/$a; fi
+        done
+    fi
+    S=$(mktemp -d "${TMPDIR:-/tmp}/rift.XXXXXX") || die "can't make a temp folder"
+    export RIFT_STATE=$S RIFT_SELF=$SELF
+    local watcher=''
+    trap '[[ -n $watcher ]] && kill "$watcher" 2> /dev/null; rm -rf "$S"' EXIT
+    printf '%s' "$mode" > "$S/mode"
+    printf '%s' "$root" > "$S/root"
+    printf '%s' "$base" > "$S/base"
+    if [[ $mode == plain ]]; then : > "$S/paths"; printf '%s\0' "${plain[@]}" > "$S/plain"
+    else : > "$S/plain"; if ((${#args[@]})); then printf '%s\0' "${args[@]}" > "$S/paths"; else : > "$S/paths"; fi; fi
+    if ((${#delta[@]})); then printf '%s\0' "${delta[@]}" > "$S/delta"; else : > "$S/delta"; fi
+    cd "$root" || die "can't enter $root"
+    "$SELF" __watch > /dev/null 2>&1 &
+    watcher=$!
+    local out=$S/out rc
+    rows | fzf --ansi --multi --no-sort --track --id-nth=1 --delimiter='\x00:' --with-nth=6.. \
+        --layout=reverse-list --gutter=' ' --pointer='▶' \
+        --preview-window='right,60%,border-rounded' --preview "$q __preview {1} {2} {3}" \
+        --footer-border=rounded --footer "$(footer)" --header "$(header)" \
+        --prompt 'search> ' --info=hidden --expect=alt-enter \
+        --listen-unsafe="$S/fzf.sock" \
+        --bind "load:transform-header($q __header)" \
+        --bind "focus:change-footer-label()" \
+        --bind "tab:toggle+down,shift-tab:toggle+up" \
+        --bind "ctrl-r:reload-sync($q __rows)" \
+        --bind "ctrl-e:transform($q __key edit {1} {2} {3})" \
+        --bind "ctrl-o:transform($q __key full {1} {2} {3})" \
+        --bind "alt-s:transform($q __key mode)" \
+        --bind "alt-f:transform($q __key file)" \
+        --bind "alt-d:transform($q __key sbs)" \
+        --bind "alt-n:transform($q __key nonum)" \
+        --bind "alt-w:transform($q __key wrap)" \
+        --bind "alt-o:transform($q __key layout)" \
+        --bind "alt-/:transform($q __key help),f1:transform($q __key help)" \
+        --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,ctrl-p:toggle-preview" \
+        > "$out"
+    rc=$?
+    kill "$watcher" 2> /dev/null
+    watcher=''
+    ((rc == 0)) || return 0
+    local k
+    { IFS= read -r k; cat > "$S/picked"; } < "$out"
+    [[ -s $S/picked ]] || return 0
+    if [[ $k == alt-enter ]]; then
+        local repo=$root
+        [[ $mode == plain ]] && repo=''
+        jq -Rn --arg repo "$repo" --arg mode "$mode" '{
+            repo: (if $repo == "" then null else $repo end), mode: $mode,
+            files: [inputs | split("\u0000:") | {file: .[0], old: (if .[1] == "" then null else .[1] end),
+                     status: (if .[2] == "?" then "untracked" else .[2] end),
+                     added: (.[3] | tonumber? // null), removed: (.[4] | tonumber? // null)}]}' < "$S/picked"
+    elif [[ $mode == plain ]]; then
+        jq -Rr 'split("\u0000:") | .[1], .[0]' < "$S/picked"
+    else
+        jq -Rj 'split("\u0000:")[0] + "\u0000"' < "$S/picked" | relative "$root" "$cwd"
+    fi
+}
+
+case ${1:-} in
+    __rows) rows ;;
+    __header) header ;;
+    __footer) footer ;;
+    __preview) shift; preview "$@" ;;
+    __key) shift; key "$@" ;;
+    __full) shift; full "$@" ;;
+    __edit) shift; edit "$@" ;;
+    __watch) watch ;;
+    *) main "$@" ;;
+esac
