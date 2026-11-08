@@ -1,0 +1,31 @@
+- similar to rg-fzf
+- preview window will show delta output tho
+- keybind to show all the files that has changes
+- keybind to show all the jump points where there are changes
+- keybind to leave a comment for the ai agent
+- keep the regex engine for the search
+- keybind to switch preview window to show agent conversation
+- keybind to show the delta view for the selected file in full screen. exiting it would come back to the rg-fzf window the same way I open the editor in rg-fzf and come back to where I was last there on the search
+- fix for the issue raised for hunk -> create another file in the bg and compare with the original file and then merge the old comment line numbers to the new one
+- start a local server as soon as this launches in the background -> unique per repository the same way hunk has it
+- keybind to open with editor
+- skills file for the agent to address the comments
+- notes exporter in json which can then be given to kiro to answer my comments
+- keybind to enable and disable diff
+- keybind to enable and disable line numbers
+- keybind for side by side vs single view switch
+- using it as a normal diff too by selecting 2 files. normal diff mode if it's not git repo. git diff mode if it's a git repo. can explicitly invoke normal or git diff using arguments as well
+- rift should support the arguments used for delta
+- enable and disable line wrapping
+- shortcut to see all keybinds
+- theming for diff output
+- keybind for horizontal vs vertical window mode switch for fzf 
+- support for single file mode to just add comments for the ai to fix things up
+- options to include staged files in diff preview mode
+- adding comments to lines creates a metadata file that will track convo for every line and will change line numbers as there are edits made to the file
+- fzf allows selection and multiple file selection of files so use that to show only the diff for selected files (like it lists like all the changed files in the git diff and I can switch to file selection mode and select the files I want to see diffs for)
+- not sure if this is possible but I know fzf has a listen option and when I'm vibecoding with AI, ai can make changes throught that and I can see the ai changes in the preview window and I can choose whether I want to accept it or not
+- keybind to change diff mode to use difftastic
+- ability to see the metadata reasoning/explanation behind every diff -> sounds cool but no idea how I'd implement that
+- git blame integration (optional later)
+- git merge conflicts (optional later)
