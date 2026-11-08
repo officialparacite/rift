@@ -75,7 +75,7 @@ JSON from `Alt-Enter`:
 
 ## In Herdr
 
-The RAM layout in `~/.config/herdr-app` opens rift as a space's git view: click the GIT region of a space and rift opens in a new tab in that space's repo. Quitting rift closes that tab.
+The RAM layout in `~/.config/herdr-app` has a rift level: click the GIT region of a space (or press `ctrl-b r`) and rift opens in a new tab named rift, at that space's repo. Quitting rift closes that tab and goes back to the tab you came from.
 
 ## Tests
 
