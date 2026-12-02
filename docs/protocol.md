@@ -105,8 +105,8 @@ repository, like `patch`.
 `rift patch` answers with the change taken apart the same way `rift diff`
 takes one apart, so the panel can show it before anybody says yes, plus
 `lands`: whether git would accept it, and `why` when it wouldn't. It also
-hands back what the message said about itself — `from`, `note`, `base`, and
-`notes` (one entry per place that carries a remark) — so the panel can show
+hands back what the message said about itself (`from`, `note`, `base`, and
+`notes`, one entry per place that carries a remark), so the panel can show
 who a change is from and what it is for above the diff. A bare patch has
 none of those, and says so with nulls. For a `code` message it also lists
 `places`: each one's `lines` as the message has them, `at` (where its code is
