@@ -57,6 +57,18 @@ pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
     at(cmd, cwd)
 }
 
+/// Runs git with an index of Rift's own (GIT_INDEX_FILE), so the working
+/// tree can be read or a tree made without touching the repository's own
+/// index. The read flags stay in front: nothing optional is written.
+pub fn git_index<S: AsRef<OsStr>>(cwd: &Path, index: &Path, args: &[S]) -> Result<Out> {
+    let mut cmd = Command::new("git");
+    cmd.args(READ);
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    cmd.env("GIT_INDEX_FILE", index);
+    at(cmd, cwd)
+}
+
 fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {
     match cmd.output() {
         Ok(o) => Ok(Out {

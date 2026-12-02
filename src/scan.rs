@@ -38,6 +38,8 @@ pub struct File {
     /// Not in the repository yet, so all of it is new.
     pub untracked: bool,
     pub conflict: bool,
+    /// Some of its change is staged (in the index), not only in the file.
+    pub staged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,9 @@ pub enum Source {
     Worktree,
     /// One commit's own change.
     Commit(String),
+    /// Since you last looked: what changed after the files were last marked
+    /// reviewed (seen.rs).
+    Seen,
 }
 
 impl Source {
@@ -63,12 +68,13 @@ impl Source {
         match self {
             Source::Worktree => "worktree",
             Source::Commit(_) => "commit",
+            Source::Seen => "seen",
         }
     }
     pub fn rev(&self) -> Option<&str> {
         match self {
-            Source::Worktree => None,
             Source::Commit(r) => Some(r),
+            _ => None,
         }
     }
 }
@@ -170,6 +176,7 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 binary: false,
                 untracked: true,
                 conflict: false,
+                staged: false,
             });
             continue;
         }
@@ -184,6 +191,7 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 binary: false,
                 untracked: false,
                 conflict: true,
+                staged: false,
             });
             continue;
         }
@@ -200,6 +208,7 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 binary: false,
                 untracked: false,
                 conflict: false,
+                staged: !xy.starts_with('.'),
             });
             continue;
         }
@@ -219,6 +228,7 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 binary: false,
                 untracked: false,
                 conflict: false,
+                staged: !xy.starts_with('.'),
             });
         }
     }
@@ -264,7 +274,7 @@ fn letter(xy: &str) -> char {
 /// `git diff --numstat -z`: "added\tremoved\tpath" per field, and for a
 /// rename an empty path followed by the old and new paths. A binary file has
 /// "-" for both counts.
-fn numstat(text: &str, into: &mut HashMap<String, (u32, u32, bool)>) {
+pub(crate) fn numstat(text: &str, into: &mut HashMap<String, (u32, u32, bool)>) {
     let fields: Vec<&str> = text.split('\0').collect();
     let mut i = 0usize;
     while i < fields.len() {
@@ -340,7 +350,26 @@ pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<File>> {
         "git show",
         dir,
     )?;
-    let text = names.text();
+    let mut files = name_status(&names.text());
+    let mut stats = HashMap::new();
+    let out = git(dir, &["show", "--format=", "--numstat", "-z", rev])?;
+    if out.ok() {
+        numstat(&out.text(), &mut stats);
+    }
+    for f in &mut files {
+        if let Some(&(add, del, binary)) = stats.get(&f.path) {
+            f.add = add;
+            f.del = del;
+            f.binary = binary;
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// `--name-status -z`: a letter (R and C with a score), then the path, or
+/// the old and new paths of a rename.
+pub(crate) fn name_status(text: &str) -> Vec<File> {
     let fields: Vec<&str> = text.split('\0').collect();
     let mut files = Vec::new();
     let mut i = 0usize;
@@ -379,22 +408,10 @@ pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<File>> {
             binary: false,
             untracked: false,
             conflict: false,
+            staged: false,
         });
     }
-    let mut stats = HashMap::new();
-    let out = git(dir, &["show", "--format=", "--numstat", "-z", rev])?;
-    if out.ok() {
-        numstat(&out.text(), &mut stats);
-    }
-    for f in &mut files {
-        if let Some(&(add, del, binary)) = stats.get(&f.path) {
-            f.add = add;
-            f.del = del;
-            f.binary = binary;
-        }
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    files
 }
 
 /// The unified diff of one file. An untracked file has nothing to compare
@@ -407,7 +424,7 @@ pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Res
             // An untracked file isn't in the repository at all, so git has
             // nothing to compare: its own text is the whole change.
             if file.untracked {
-                return Ok(added_whole(&dir.join(&file.path)));
+                return Ok(added_whole(&dir.join(&file.path), &file.path));
             }
             let mut args: Vec<&str> = vec![
                 "diff",
@@ -427,6 +444,7 @@ pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Res
             let out = need(git(dir, &args)?, "git diff", dir)?;
             Ok(out.text())
         }
+        Source::Seen => crate::seen::file_diff(repo, file, context),
         Source::Commit(rev) => {
             let mut args: Vec<&str> = vec![
                 "show",
@@ -448,19 +466,23 @@ pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Res
     }
 }
 
-/// A file with no earlier version, as a diff: every line added.
-fn added_whole(path: &Path) -> String {
+/// A file with no earlier version, as git writes its diff: the headers of a
+/// new file (with its mode), then every line added. An empty file is the
+/// headers alone; a binary one has no text to show, so nothing.
+fn added_whole(path: &Path, name: &str) -> String {
     let Ok(bytes) = std::fs::read(path) else { return String::new() };
     if bytes.contains(&0) {
         return String::new();
     }
+    let mode = if is_executable(path) { "100755" } else { "100644" };
+    let mut out = format!("diff --git a/{name} b/{name}\nnew file mode {mode}\n");
     let text = String::from_utf8_lossy(&bytes);
     let body = text.strip_suffix('\n').unwrap_or(&text);
-    if body.is_empty() {
-        return String::new();
+    if body.is_empty() && bytes.is_empty() {
+        return out;
     }
     let lines: Vec<&str> = body.split('\n').collect();
-    let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len());
+    out.push_str(&format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,{} @@\n", lines.len()));
     for line in lines {
         out.push('+');
         out.push_str(line);
@@ -491,6 +513,10 @@ pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, O
             };
             (old, new)
         }
+        Source::Seen => {
+            let new = if file.status == 'D' { None } else { std::fs::read(dir.join(&file.path)).ok().and_then(text_of) };
+            (crate::seen::old_text(repo, file), new)
+        }
         Source::Commit(rev) => {
             let old = if file.status == 'A' { None } else { show(repo, &format!("{rev}^:{old_path}")) };
             let new = if file.status == 'D' { None } else { show(repo, &format!("{rev}:{}", file.path)) };
@@ -499,12 +525,28 @@ pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, O
     }
 }
 
+/// A file's text as git has it (`REV:PATH`), or None when it isn't there or
+/// isn't text.
+pub(crate) fn show_text(repo: &Repo, what: &str) -> Option<String> {
+    show(repo, what)
+}
+
 fn show(repo: &Repo, what: &str) -> Option<String> {
     let out = git(&repo.top, &["show", what]).ok()?;
     if !out.ok() {
         return None;
     }
     text_of(out.out)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    false
 }
 
 fn text_of(bytes: Vec<u8>) -> Option<String> {

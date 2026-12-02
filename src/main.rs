@@ -11,6 +11,7 @@
 //!     rift patch --root DIR (--message FILE | --patch FILE)
 //!     rift apply --root DIR --patch FILE [--only PATH] [--reverse] [--check]
 //!     rift propose --root DIR --patch FILE --from NAME [--note TEXT]
+//!     rift seen --root DIR [--path FILE...] [--set TREE | --clear]
 //!     rift show --root DIR --path FILE [--lines A-B] [--context N]
 //!     rift places --root DIR [--root DIR...] --text FILE
 //!     rift version
@@ -20,6 +21,7 @@ mod patch;
 mod proto;
 mod run;
 mod scan;
+mod seen;
 mod syntax;
 
 use err::{Code, Error, Result};
@@ -84,6 +86,10 @@ struct Flags {
     lines: Option<(u32, u32)>,
     /// (places) the file holding the text to read places from.
     text: Option<String>,
+    /// (seen) every --path given, and what to put the record back to.
+    paths: Vec<String>,
+    set: Option<String>,
+    clear: bool,
 }
 
 impl Flags {
@@ -106,6 +112,9 @@ impl Flags {
             check: false,
             lines: None,
             text: None,
+            paths: Vec::new(),
+            set: None,
+            clear: false,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -120,7 +129,13 @@ impl Flags {
             };
             match a {
                 "--root" => f.roots.push(value("--root")?),
-                "--path" => f.path = Some(value("--path")?),
+                "--path" => {
+                    let v = value("--path")?;
+                    f.paths.push(v.clone());
+                    f.path = Some(v);
+                }
+                "--set" => f.set = Some(value("--set")?),
+                "--clear" => f.clear = true,
                 "--rev" => rev = Some(value("--rev")?),
                 "--source" => kind = value("--source")?,
                 "--context" => {
@@ -167,9 +182,10 @@ impl Flags {
         f.source = match kind.as_str() {
             "worktree" => Source::Worktree,
             "commit" => Source::Commit(rev.unwrap_or_else(|| "HEAD".into())),
+            "seen" => Source::Seen,
             other => {
                 return Err(Error::new(Code::BadArgs, format!("no such source: {other}"))
-                    .help("worktree (everything since the last commit) or commit"))
+                    .help("worktree (everything since the last commit), seen (since you last looked) or commit"))
             }
         };
         if f.cmd.is_empty() {
@@ -195,12 +211,14 @@ rift reads what changed in a folder and writes it as JSON.
   rift patch --root DIR --message FILE     what that message would change
   rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
+  rift seen --root DIR [--path FILE...]    you reviewed these (all of them without --path)
   rift show --root DIR --path FILE         a file as it is now
   rift places --root DIR --text FILE       the file:line places some text names
   rift version
 
 Options
   --source worktree   everything since the last commit (the default)
+  --source seen       since you last looked (marked reviewed with rift seen)
   --source commit --rev REV   one commit's own change
   --context N         lines of context around each change (3)
   --no-syntax         skip the colours
@@ -213,6 +231,8 @@ Options
   --note TEXT         (propose) what the change is for
   --lines A-B         (show) just those lines, with --context around them
   --text FILE         (places) the text to read places from
+  --set TREE          (seen) put the reviewed state back to TREE
+  --clear             (seen) forget what was reviewed
 ";
 
 fn work(f: Flags) -> Result<Value> {
@@ -224,6 +244,7 @@ fn work(f: Flags) -> Result<Value> {
         "apply" => do_apply(&f),
         "propose" | "wrap" => do_propose(&f),
         "show" => do_show(&f),
+        "seen" => do_seen(&f),
         "places" => do_places(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
         "help" => {
@@ -283,6 +304,7 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
     };
     let (files, commit) = match source {
         Source::Worktree => (scan::worktree_files(&repo)?, None),
+        Source::Seen => (seen::files(&repo)?, None),
         Source::Commit(rev) => {
             let c = scan::commit_of(&repo, rev)?;
             (scan::commit_files(&repo, rev)?, Some(c))
@@ -301,6 +323,17 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         "files": files.iter().map(file_json).collect::<Vec<_>>(),
         "add": add,
         "del": del,
+        // Whether you have marked anything reviewed here (since you last
+        // looked is since the last commit until you have), and since the
+        // last commit, which files changed after you looked (the rest you
+        // have reviewed as they are).
+        "seen": seen::tree(&repo),
+        "unseen": match source {
+            Source::Worktree if seen::tree(&repo).is_some() => {
+                Value::from(seen::files(&repo)?.into_iter().map(|f| f.path).collect::<Vec<_>>())
+            }
+            _ => Value::Null,
+        },
         "error": Value::Null,
     }))
 }
@@ -329,6 +362,7 @@ fn file_json(f: &File) -> Value {
         "binary": f.binary,
         "untracked": f.untracked,
         "conflict": f.conflict,
+        "staged": f.staged,
     })
 }
 
@@ -350,6 +384,7 @@ fn do_diff(f: &Flags) -> Result<Value> {
     })?;
     let files = match &f.source {
         Source::Worktree => scan::worktree_files(&repo)?,
+        Source::Seen => seen::files(&repo)?,
         Source::Commit(rev) => {
             // Asked about a commit that isn't there, say that, rather than
             // passing git's own usage line on.
@@ -412,7 +447,9 @@ fn do_diff(f: &Flags) -> Result<Value> {
         "source": source_json(&f.source),
         "file": file_json(&file),
         "language": language,
-        "binary": file.binary || (out_hunks.is_empty() && file.add == 0 && file.del == 0 && file.status != 'M'),
+        // Binary as git says it (numstat's "-", or its "Binary files differ"),
+        // so an empty new file is an empty file, not a binary one.
+        "binary": file.binary || (out_hunks.is_empty() && text.contains("Binary files ")),
         "truncated": truncated,
         // The diff itself, so the panel can send this file's change on
         // without asking again.
@@ -629,6 +666,8 @@ fn do_patch(f: &Flags) -> Result<Value> {
         "rift": 1,
         "kind": "patch",
         "root": dir.display().to_string(),
+        // What the paths are from: the repository's top, or the folder.
+        "top": base.display().to_string(),
         "from": from,
         "note": note,
         "base": against,
@@ -839,6 +878,7 @@ fn do_show(f: &Flags) -> Result<Value> {
         "rift": 1,
         "kind": "show",
         "root": dir.display().to_string(),
+        "top": base.display().to_string(),
         "path": path,
         "file": { "path": path, "old_path": Value::Null, "status": " ", "add": 0, "del": 0, "binary": binary },
         "language": syntax::language(&path),
@@ -878,12 +918,13 @@ fn do_places(f: &Flags) -> Result<Value> {
         }
         let note = note_of(line, &found);
         for s in &found {
-            let Some((dir, rel)) = locate(&bases, &s.file) else { continue };
+            let Some((dir, top, rel)) = locate(&bases, &s.file) else { continue };
             if !seen.insert((dir.clone(), rel.clone(), s.first, s.last)) {
                 continue;
             }
             out.push(json!({
                 "root": dir,
+                "top": top,
                 "file": rel,
                 "lines": [s.first, s.last],
                 "note": note,
@@ -993,7 +1034,7 @@ fn note_of(line: &str, found: &[Spot]) -> Value {
 /// Which folder holds FILE, and its path inside that folder's top. A path
 /// that starts with the folder itself is made relative; `./`, `a/` and `b/`
 /// (what a diff puts in front) are tried without.
-fn locate(bases: &[(std::path::PathBuf, std::path::PathBuf)], file: &str) -> Option<(String, String)> {
+fn locate(bases: &[(std::path::PathBuf, std::path::PathBuf)], file: &str) -> Option<(String, String, String)> {
     for (dir, base) in bases {
         let mut tries: Vec<String> = Vec::new();
         let given = file.trim_start_matches("./");
@@ -1022,7 +1063,7 @@ fn locate(bases: &[(std::path::PathBuf, std::path::PathBuf)], file: &str) -> Opt
         }
         for rel in tries {
             if inside(&rel).is_ok() && base.join(&rel).is_file() {
-                return Some((dir.display().to_string(), rel));
+                return Some((dir.display().to_string(), base.display().to_string(), rel));
             }
         }
     }
@@ -1070,4 +1111,42 @@ mod tests {
         assert_eq!(note("src/lib.rs:44-50: missing check"), Value::from("missing check"));
         assert_eq!(note("src/lib.rs:44"), Value::Null);
     }
+}
+
+// ---------------------------------------------------------------- seen
+
+/// You reviewed these: the files as they are now become what "since you last
+/// looked" compares with (all of them, or each --path; a rename takes both
+/// of its names). `--set TREE` puts an earlier record back (Rift's undo),
+/// `--clear` forgets it. What it replaced comes back as `before`.
+fn do_seen(f: &Flags) -> Result<Value> {
+    let dir = run::folder(&f.root()?)?;
+    let repo = scan::repo_at(&dir)?.ok_or_else(|| {
+        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
+            .help("since you last looked is kept by git, so the folder has to be in a repository")
+    })?;
+    let before = seen::tree(&repo);
+    let now = if f.clear {
+        seen::set(&repo, None)?;
+        None
+    } else if let Some(t) = &f.set {
+        let ok = run::git(&repo.top, &["cat-file", "-t", t])?;
+        if !ok.ok() || ok.text().trim() != "tree" {
+            return Err(Error::new(Code::BadArgs, format!("{t} isn't a tree git has"))
+                .help("--set takes what rift seen answered as before"));
+        }
+        seen::set(&repo, Some(t))?;
+        Some(t.clone())
+    } else {
+        Some(seen::mark(&repo, &f.paths)?.1)
+    };
+    Ok(json!({
+        "rift": 1,
+        "kind": "seen",
+        "root": dir.display().to_string(),
+        "before": before,
+        "seen": now,
+        "paths": f.paths,
+        "error": Value::Null,
+    }))
 }

@@ -20,6 +20,7 @@ panel stays a panel.
 ```
 rift scan --root DIR [--root DIR...]     what changed, per folder
 rift diff --root DIR --path FILE         one file's diff, coloured
+rift seen --root DIR [--path FILE...]    you reviewed these: since you last looked starts here
 rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
 rift places --root DIR --text FILE       the file:line places some text names
 rift version
@@ -28,6 +29,7 @@ rift version
 | Option | What it does |
 |---|---|
 | `--source worktree` | everything since the last commit, staged or not (the default) |
+| `--source seen` | since you last looked: what changed after you marked it reviewed (`rift seen`) |
 | `--source commit --rev REV` | one commit's own change |
 | `--context N` | lines of unchanged code around each change (3) |
 | `--no-syntax` | skip the colours |
@@ -65,6 +67,18 @@ one replaces, so only what really changed is lit.
 Colours come from each version of the file as a whole, not from the diff's own
 lines, because a quote or a comment that opened higher up decides what the
 lines under it are.
+
+## Since you last looked
+
+`rift seen` records the files as they are now as reviewed: all of a
+repository, or each `--path`. `--source seen` then shows only what changed
+after that, so an agent's second round of edits doesn't hide in its first.
+The record is one git tree in a ref of the worktree's own
+(`refs/worktree/rift/seen`): it moves only when you say so, `git log --all`
+doesn't list it, `git gc` keeps it, and the index and the files are never
+touched. `--set TREE` puts an earlier record back (what `rift seen` answered
+as `before`), `--clear` forgets it. New files over 8 MB aren't compared (git
+would keep a copy of each); since the last commit still lists them.
 
 ## Messages, and making changes
 
