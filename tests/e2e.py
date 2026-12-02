@@ -584,13 +584,137 @@ try:
                 {"file": "a.txt", "lines": [1, 1], "code": "one", "replace_with": "ONE", "note": "louder"},
                 {"file": "a.txt", "lines": [2, 2], "code": "two", "replace_with": "TWO", "note": None}]},
             "noted.json"))
-        assert out["notes"] == [{"file": "a.txt", "lines": [1, 1], "note": "louder"}], out["notes"]
+        assert out["notes"] == [{"file": "a.txt", "lines": [1, 1], "note": "louder", "state": "here"}], out["notes"]
         assert out["from"] is None and out["note"] is None, out
         # A bare patch says nothing about itself, and admits it.
         out = rift("patch", "--root", repo, "--patch", path)
         assert out["from"] is None and out["note"] is None and out["base"] is None and out["notes"] == [], out
 
     ok("patch: who a change is from, what it is for, and a remark on some lines", check_words)
+
+    def check_pointers():
+        # A message that only points at lines (an agent's review: notes, no
+        # answers) changes nothing; it comes back as places, each with where
+        # its code is now.
+        write(f"{repo}/b.txt", "alpha\nbeta\ngamma\nbeta\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "b")
+        review = {"rift": 1, "kind": "code", "places": [
+            {"file": "b.txt", "lines": [1, 1], "code": "alpha", "replace_with": None, "note": "a name"},
+            {"file": "b.txt", "lines": [1, 1], "code": "gamma", "replace_with": None, "note": None},
+            {"file": "b.txt", "lines": [3, 3], "code": "delta", "replace_with": None, "note": "gone"},
+            {"file": "b.txt", "lines": [1, 1], "code": "beta", "replace_with": None, "note": None},
+            {"file": "nope.txt", "lines": [1, 1], "code": "x", "replace_with": None, "note": None}]}
+        out = rift("patch", "--root", repo, "--message", msg(review, "review.json"))
+        assert out["files"] == [] and out["patch"] == "" and out["lands"] is False, out
+        states = [(p["state"], p["at"]) for p in out["places"]]
+        assert states == [("here", [1, 1]), ("moved", [3, 3]), ("changed", None), ("twice", None), ("missing", None)], states
+        assert out["notes"] == [{"file": "b.txt", "lines": [1, 1], "note": "a name", "state": "here"},
+                                {"file": "b.txt", "lines": [3, 3], "note": "gone", "state": "changed"}], out["notes"]
+        # apply has nothing to make of it, and says what an answer looks like.
+        out = rift("apply", "--root", repo, "--message", msg(review, "review.json"), code=1)
+        assert out["code"] == "bad_message" and "nothing to put in b.txt lines 1-1" in out["message"], out
+        assert open(f"{repo}/b.txt").read() == "alpha\nbeta\ngamma\nbeta\n"
+        # One answered place among pointers: that one is the change, the
+        # others' notes still come with it.
+        mixed = {"rift": 1, "kind": "code", "places": [
+            {"file": "b.txt", "lines": [1, 1], "code": "alpha", "replace_with": "ALPHA", "note": None},
+            {"file": "b.txt", "lines": [3, 3], "code": "gamma", "replace_with": None, "note": "fine as is"}]}
+        out = rift("patch", "--root", repo, "--message", msg(mixed, "mixed.json"))
+        assert [f["path"] for f in out["files"]] == ["b.txt"] and out["lands"] is True, out
+        assert out["notes"] == [{"file": "b.txt", "lines": [3, 3], "note": "fine as is", "state": "here"}], out["notes"]
+
+    ok("a message that only points (a review's notes) comes back as places, found where they are now", check_pointers)
+
+    def check_subfolder():
+        # A space's folder can be inside a repository. Paths in messages and
+        # patches are from the repository's top, as git and rift scan write
+        # them, whichever folder is given.
+        sub = os.path.join(repo, "src")
+        m = {"rift": 1, "kind": "code", "places": [
+            {"file": "src/app.ts", "lines": [1, 1], "code": "const x = 1;", "replace_with": "const x = 5;", "note": None}]}
+        out = rift("patch", "--root", sub, "--message", msg(m, "sub.json"))
+        assert [f["path"] for f in out["files"]] == ["src/app.ts"] and out["lands"] is True, out
+        out = rift("apply", "--root", sub, "--message", msg(m, "sub.json"))
+        assert open(f"{repo}/src/app.ts").read() == "const x = 5;\nexport default x;\n"
+        assert out["root"] == os.path.realpath(repo), out["root"]
+        rift("apply", "--root", sub, "--patch", out["undo"], "--reverse")
+        assert open(f"{repo}/src/app.ts").read() == "const x = 1;\nexport default x;\n"
+
+    ok("a folder inside a repository: paths are from the repository's top", check_subfolder)
+
+    def check_show():
+        long = "".join(f"line {i}\n" for i in range(1, 31))
+        write(f"{repo}/long.txt", long)
+        out = rift("show", "--root", repo, "--path", "long.txt", "--lines", "10-12", "--context", "2")
+        assert out["kind"] == "show" and out["lines"] == 30 and out["truncated"] is False, out
+        ls = lines_of(out)
+        assert [l[2] for l in ls] == list(range(8, 15)), ls
+        assert all(l[0] == " " and l[1] == l[2] for l in ls), "every line unchanged, with both numbers"
+        assert ls[2][3] == "line 10"
+        # Coloured as diffs are.
+        out = rift("show", "--root", repo, "--path", "src/app.ts")
+        parts = out["hunks"][0]["lines"][0]["parts"]
+        assert any(p["class"] == "keyword" for p in parts), parts
+        assert [l[2] for l in lines_of(out)] == [1, 2], "the whole file"
+        # The end of the file is the end; a line past it is refused.
+        out = rift("show", "--root", repo, "--path", "long.txt", "--lines", "29-40")
+        assert [l[2] for l in lines_of(out)][-1] == 30
+        out = rift("show", "--root", repo, "--path", "long.txt", "--lines", "31", code=1)
+        assert out["code"] == "bad_args" and "has 30 lines" in out["message"], out
+        assert rift("show", "--root", repo, "--path", "../x", code=1)["code"] == "bad_args"
+        assert rift("show", "--root", repo, "--path", "nope.txt", code=1)["code"] == "no_such_file"
+        assert rift("show", "--root", repo, "--path", "src", code=1)["code"] == "no_such_file"
+        # An empty file, a binary one, and a folder that isn't a repository.
+        write(f"{repo}/empty.txt", "")
+        out = rift("show", "--root", repo, "--path", "empty.txt")
+        assert out["lines"] == 0 and out["hunks"] == [], out
+        with open(f"{repo}/blob.bin", "wb") as fh:
+            fh.write(b"\x00\x01\x02 binary")
+        out = rift("show", "--root", repo, "--path", "blob.bin")
+        assert out["binary"] is True and out["hunks"] == [], out
+        plain = os.path.join(TMP2, "plain2")
+        write(f"{plain}/notes.md", "# hi\n")
+        out = rift("show", "--root", plain, "--path", "notes.md")
+        assert lines_of(out) == [(" ", 1, 1, "# hi")], lines_of(out)
+        # From a folder inside the repository, the path is from its top.
+        out = rift("show", "--root", os.path.join(repo, "src"), "--path", "src/app.ts", "--lines", "2")
+        assert [l[3] for l in lines_of(out)] == ["const x = 1;", "export default x;"], lines_of(out)
+        for name in ["long.txt", "empty.txt", "blob.bin"]:
+            os.remove(f"{repo}/{name}")
+
+    ok("show: a file as it is now, or the lines around a place, drawn like a diff", check_show)
+
+    def check_places():
+        reply = (
+            "I looked at it:\n"
+            "- `src/app.ts:1` \u2014 x could be const-folded\n"
+            "- a.txt:2-3: these two read oddly\n"
+            "- missing.rs:4 is in no folder\n"
+            "Also see [the export](src/app.ts#L2), and at 10:30 a.txt:2-3 again.\n"
+            f"{repo}/a.txt:1 by its whole path\n"
+        )
+        path = os.path.join(TMP2, "reply.txt")
+        write(path, reply)
+        out = rift("places", "--root", repo, "--text", path)
+        got = [(p["file"], p["lines"], p["note"]) for p in out["places"]]
+        assert got == [("src/app.ts", [1, 1], "x could be const-folded"),
+                       ("a.txt", [2, 3], "these two read oddly"),
+                       ("src/app.ts", [2, 2], "Also see the export, and at 10:30 again."),
+                       ("a.txt", [1, 1], "by its whole path")], got
+        assert all(p["root"] == os.path.realpath(repo) for p in out["places"]), out
+        # Several folders: each place is in the one that has its file.
+        other = os.path.join(TMP2, "other")
+        write(f"{other}/only-here.md", "x\n")
+        write(path, "only-here.md:1 and a.txt:1\n")
+        out = rift("places", "--root", repo, "--root", other, "--text", path)
+        got = [(os.path.basename(p["root"]), p["file"]) for p in out["places"]]
+        assert got == [("other", "only-here.md"), ("api", "a.txt")], got
+        write(path, "nothing here\n")
+        assert rift("places", "--root", repo, "--text", path)["places"] == []
+        assert rift("places", "--root", repo, code=1)["code"] == "bad_args"
+
+    ok("places: the file:line places an agent's reply names, with the rest of each line as its note", check_places)
 
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
@@ -600,15 +724,20 @@ try:
         plain = os.path.join(TMP2, "plain")
         os.makedirs(plain, exist_ok=True)
         write(f"{plain}/a.txt", "one\n")
-        out = rift("apply", "--root", plain, "--message", msg(code_msg), code=1)
-        assert out["code"] == "not_a_repo", out
+        write(f"{plain}/a.txt", "one\ntwo\nthree\n")
+        before = rift("patch", "--root", plain, "--message", msg(code_msg))
+        assert before["lands"] is True and [f["path"] for f in before["files"]] == ["a.txt"], before
+        out = rift("apply", "--root", plain, "--message", msg(code_msg))
+        assert open(f"{plain}/a.txt").read() == "one\nTWO\nand a half\nthree\n", "a plain folder takes it"
+        rift("apply", "--root", plain, "--patch", out["undo"], "--reverse")
+        assert open(f"{plain}/a.txt").read() == "one\ntwo\nthree\n", "and gives it back"
         # A message that names a file outside the folder never gets that far.
         out = rift("patch", "--root", repo, "--message", msg(
             {"rift": 1, "kind": "code", "places": [{"file": "../../etc/hosts", "lines": [1, 1], "code": "x",
                                                     "replace_with": "y"}]}, "out.json"), code=1)
         assert out["code"] == "bad_message" and "outside the folder" in out["message"], out
 
-    ok("every refusal on the way in: empty, missing, not a repository, a path leading out", check_refusals)
+    ok("every refusal on the way in: empty, missing, a path leading out; a plain folder takes a change", check_refusals)
 
 finally:
     shutil.rmtree(TMP2, ignore_errors=True)

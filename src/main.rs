@@ -11,6 +11,8 @@
 //!     rift patch --root DIR (--message FILE | --patch FILE)
 //!     rift apply --root DIR --patch FILE [--only PATH] [--reverse] [--check]
 //!     rift propose --root DIR --patch FILE --from NAME [--note TEXT]
+//!     rift show --root DIR --path FILE [--lines A-B] [--context N]
+//!     rift places --root DIR [--root DIR...] --text FILE
 //!     rift version
 mod diff;
 mod err;
@@ -78,6 +80,10 @@ struct Flags {
     only: Vec<String>,
     reverse: bool,
     check: bool,
+    /// (show) just these lines, with --context around them.
+    lines: Option<(u32, u32)>,
+    /// (places) the file holding the text to read places from.
+    text: Option<String>,
 }
 
 impl Flags {
@@ -98,6 +104,8 @@ impl Flags {
             only: Vec::new(),
             reverse: false,
             check: false,
+            lines: None,
+            text: None,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -126,6 +134,14 @@ impl Flags {
                 "--from" => f.from = Some(value("--from")?),
                 "--note" => f.note = Some(value("--note")?),
                 "--only" => f.only.push(value("--only")?),
+                "--text" => f.text = Some(value("--text")?),
+                "--lines" => {
+                    let v = value("--lines")?;
+                    f.lines = Some(line_range(&v).ok_or_else(|| {
+                        Error::new(Code::BadArgs, format!("--lines wants FIRST-LAST or one line, not {v}"))
+                            .help("counting from 1: --lines 10-20, or --lines 12")
+                    })?);
+                }
                 "--reverse" => f.reverse = true,
                 "--check" => f.check = true,
                 "--no-syntax" => f.syntax = false,
@@ -179,6 +195,8 @@ rift reads what changed in a folder and writes it as JSON.
   rift patch --root DIR --message FILE     what that message would change
   rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
+  rift show --root DIR --path FILE         a file as it is now
+  rift places --root DIR --text FILE       the file:line places some text names
   rift version
 
 Options
@@ -193,6 +211,8 @@ Options
   --check             (apply) would it land? change nothing
   --reverse           (apply) undo it
   --note TEXT         (propose) what the change is for
+  --lines A-B         (show) just those lines, with --context around them
+  --text FILE         (places) the text to read places from
 ";
 
 fn work(f: Flags) -> Result<Value> {
@@ -203,13 +223,15 @@ fn work(f: Flags) -> Result<Value> {
         "patch" => do_patch(&f),
         "apply" => do_apply(&f),
         "propose" | "wrap" => do_propose(&f),
+        "show" => do_show(&f),
+        "places" => do_places(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
         "help" => {
             print!("{HELP}");
             Ok(json!({ "rift": 1, "kind": "help", "version": VERSION }))
         }
         other => Err(Error::new(Code::BadArgs, format!("no such command: {other}"))
-            .help("scan, diff, check, patch, apply, propose or version; rift --help explains them")),
+            .help("scan, diff, check, patch, apply, propose, show, places or version; rift --help explains them")),
     }
 }
 
@@ -508,49 +530,100 @@ fn do_check(f: &Flags) -> Result<Value> {
     })
 }
 
+/// The folder a change's paths are against: the repository's top when the
+/// folder is in one (git writes paths from there, and so does `rift scan`),
+/// else the folder itself, since a change can land in a folder that isn't a
+/// repository too (git apply works there, like patch).
+fn base_of(dir: &std::path::Path) -> Result<(std::path::PathBuf, Option<Repo>)> {
+    let repo = scan::repo_at(dir)?;
+    let base = repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| dir.to_path_buf());
+    Ok((base, repo))
+}
+
+fn read_file(path: &str) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))
+}
+
+/// Where a message's place is in the file now: at its lines, moved (found by
+/// its text), changed (not there any more), twice (no telling which), or
+/// missing (no such file).
+fn place_json(base: &std::path::Path, p: &proto::Place) -> Value {
+    let (state, at) = match patch::read_place(base, &p.file) {
+        Err(_) => ("missing", Value::Null),
+        Ok(text) => {
+            let lines = patch::split(&text);
+            match patch::find(&lines, p) {
+                patch::Found::Here(a, b) => ("here", json!([a, b])),
+                patch::Found::Moved(a, b) => ("moved", json!([a, b])),
+                patch::Found::Gone => ("changed", Value::Null),
+                patch::Found::Twice(_) => ("twice", Value::Null),
+            }
+        }
+    };
+    json!({
+        "file": p.file,
+        "lines": [p.first, p.last],
+        "at": at,
+        "state": state,
+        "note": p.note,
+        "answered": p.replace_with.is_some(),
+    })
+}
+
 /// What a message or a patch would change, as a diff taken apart the same way
 /// `rift diff` takes one apart, so the panel can show it before anybody says
-/// yes. Nothing is changed here.
+/// yes. Nothing is changed here. A message that changes nothing (its places
+/// only point at lines, maybe with a note on them) answers with no files and
+/// its places, for the panel to open.
 fn do_patch(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
+    let (base, _) = base_of(&dir)?;
     // What the message says about itself: who it is from, what it is for, and
-    // any remark on the lines it names. The panel shows these above the diff,
-    // and keeps none of them.
+    // where each of its places is now, with any remark on it. The panel shows
+    // these above the diff, and keeps none of them.
     let mut from = Value::Null;
     let mut note = Value::Null;
-    let mut base = Value::Null;
-    let mut notes: Vec<Value> = Vec::new();
+    let mut against = Value::Null;
+    let mut places: Vec<Value> = Vec::new();
     let text = if let Some(path) = &f.patch {
-        std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
+        read_file(path)?
     } else {
         let (_, m) = message_of(f)?;
         match &m {
-            proto::Message::Change { from: who, note: why, base: against, .. } => {
+            proto::Message::Change { from: who, note: why, base: rev, .. } => {
                 from = who.clone().map(Value::from).unwrap_or(Value::Null);
                 note = why.clone().map(Value::from).unwrap_or(Value::Null);
-                base = against.clone().map(Value::from).unwrap_or(Value::Null);
+                against = rev.clone().map(Value::from).unwrap_or(Value::Null);
             }
-            proto::Message::Code { places } => {
-                for p in places.iter().filter(|p| p.note.is_some()) {
-                    notes.push(json!({ "file": p.file, "lines": [p.first, p.last], "note": p.note }));
-                }
+            proto::Message::Code { places: list } => {
+                places = list.iter().map(|p| place_json(&base, p)).collect();
             }
         }
-        patch::of(&dir, &m)?
+        patch::of(&base, &m)?
     };
-    if text.trim().is_empty() {
+    // A remark is shown where its lines are now, when they can be found.
+    let notes: Vec<Value> = places
+        .iter()
+        .filter(|p| !p["note"].is_null())
+        .map(|p| json!({
+            "file": p["file"],
+            "lines": if p["at"].is_null() { p["lines"].clone() } else { p["at"].clone() },
+            "note": p["note"],
+            "state": p["state"],
+        }))
+        .collect();
+    if text.trim().is_empty() && places.is_empty() {
         return Err(Error::new(Code::BadMessage, "that patch is empty").help("a unified diff, as git writes one"));
     }
-    let repo = scan::repo_at(&dir)?;
     let files = patch::files_in(&text);
     // Would it land? git says, before anything is changed.
-    let (lands, why) = match &repo {
-        Some(r) => match patch::apply(r, &text, false, true) {
+    let (lands, why) = if text.trim().is_empty() {
+        (false, Value::Null)
+    } else {
+        match patch::apply(&base, &text, false, true) {
             Ok(_) => (true, Value::Null),
             Err(e) => (false, e.json()),
-        },
-        None => (false, Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
-            .help("Rift makes changes through git, so the folder has to be in a repository").json()),
+        }
     };
     Ok(json!({
         "rift": 1,
@@ -558,7 +631,8 @@ fn do_patch(f: &Flags) -> Result<Value> {
         "root": dir.display().to_string(),
         "from": from,
         "note": note,
-        "base": base,
+        "base": against,
+        "places": places,
         "notes": notes,
         "files": files.iter().map(|path| file_patch(&text, path, f)).collect::<Vec<_>>(),
         "patch": text,
@@ -593,19 +667,21 @@ fn file_patch(text: &str, path: &str, f: &Flags) -> Value {
 
 /// Makes the change, all of it or none (that is `git apply`), and keeps the
 /// patch so it can be undone. `--only` leaves the other files (or the other
-/// single changes) out, `--check`
-/// changes nothing and `--reverse` puts a change back.
+/// single changes) out, `--check` changes nothing and `--reverse` puts a
+/// change back. In a repository the change goes in at its top; in a folder
+/// that isn't one, in the folder itself.
 fn do_apply(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
-    let repo = scan::repo_at(&dir)?.ok_or_else(|| {
-        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
-            .help("Rift makes changes through git, so the folder has to be in a repository")
-    })?;
+    let (base, _) = base_of(&dir)?;
     let whole = if let Some(path) = &f.patch {
-        std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
+        read_file(path)?
     } else {
         let (_, m) = message_of(f)?;
-        patch::of(&dir, &m)?
+        let text = patch::of(&base, &m)?;
+        if let (true, proto::Message::Code { places }) = (text.is_empty(), &m) {
+            return Err(patch::nothing_in(places));
+        }
+        text
     };
     let picks = patch::picks(&whole, &f.only)?;
     let text = if picks.is_empty() { whole.clone() } else { patch::only(&whole, &picks) };
@@ -616,12 +692,12 @@ fn do_apply(f: &Flags) -> Result<Value> {
         )
         .help("rift patch lists the files a patch touches"));
     }
-    patch::apply(&repo, &text, f.reverse, true)?;
+    patch::apply(&base, &text, f.reverse, true)?;
     if f.check {
-        return Ok(json!({ "rift": 1, "kind": "applied", "checked": true, "root": repo.top.display().to_string(),
+        return Ok(json!({ "rift": 1, "kind": "applied", "checked": true, "root": base.display().to_string(),
             "files": patch::files_in(&text), "undo": Value::Null, "error": Value::Null }));
     }
-    patch::apply(&repo, &text, f.reverse, false)?;
+    patch::apply(&base, &text, f.reverse, false)?;
     // The patch itself is the undo: applied backwards, it puts everything
     // back exactly. It goes in /tmp, which a restart is allowed to forget.
     let undo = patch::remember(&text)?;
@@ -630,7 +706,7 @@ fn do_apply(f: &Flags) -> Result<Value> {
         "kind": "applied",
         "checked": false,
         "reverse": f.reverse,
-        "root": repo.top.display().to_string(),
+        "root": base.display().to_string(),
         "files": patch::files_in(&text),
         "undo": undo.display().to_string(),
         "error": Value::Null,
@@ -652,7 +728,7 @@ fn do_propose(f: &Flags) -> Result<Value> {
             .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?,
         (None, Some(_)) => {
             let (_, m) = message_of(f)?;
-            patch::of(&dir, &m)?
+            patch::of(&base_of(&dir)?.0, &m)?
         }
         (None, None) => return Err(Error::new(Code::BadArgs, "--patch names the diff to send")
             .help("a unified diff; --message takes a rift message instead")),
@@ -663,4 +739,335 @@ fn do_propose(f: &Flags) -> Result<Value> {
     let repo = scan::repo_at(&dir)?;
     let base = repo.as_ref().and_then(|r| r.head.clone());
     Ok(proto::change(&from, &dir.display().to_string(), f.note.as_deref(), base.as_deref(), &text))
+}
+
+// ---------------------------------------------------------------- show and places
+
+/// "10-20", "10–20" or "12": a range of lines, counting from 1.
+fn line_range(v: &str) -> Option<(u32, u32)> {
+    let v = v.trim();
+    let (a, b) = match v.split_once(['-', '\u{2013}', ':']) {
+        Some((a, b)) => (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?),
+        None => {
+            let n = v.parse::<u32>().ok()?;
+            (n, n)
+        }
+    };
+    if a == 0 || b < a {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// A path inside the folder: not absolute, no `..` in it.
+fn inside(path: &str) -> Result<()> {
+    if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p == "..") {
+        return Err(Error::new(Code::BadArgs, format!("that path leads outside the folder: {path}"))
+            .help("a path inside it, with no .. in it"));
+    }
+    Ok(())
+}
+
+/// One file as it is now, or the lines of it around a place, taken apart the
+/// way `rift diff` takes a diff apart (every line unchanged), so the panel
+/// draws it the same way and its lines can be picked like a diff's. Any
+/// folder will do: no repository needed.
+fn do_show(f: &Flags) -> Result<Value> {
+    let path = f.path.clone().ok_or_else(|| Error::new(Code::BadArgs, "--path says which file to show"))?;
+    inside(&path)?;
+    let dir = run::folder(&f.root()?)?;
+    let (base, _) = base_of(&dir)?;
+    let full = base.join(&path);
+    if full.is_dir() {
+        return Err(Error::new(Code::NoSuchFile, format!("{path} is a folder")).at(base.display().to_string()));
+    }
+    let bytes = std::fs::read(&full).map_err(|e| {
+        Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")).at(base.display().to_string())
+    })?;
+    let binary = bytes.iter().take(8000).any(|&b| b == 0);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let all = if binary { Vec::new() } else { patch::split(&text) };
+    let total = all.len() as u32;
+    let (mut from, mut to) = match f.lines {
+        Some((a, b)) => {
+            if a > total {
+                return Err(Error::new(Code::BadArgs, format!("{path} has {total} lines, so line {a} isn't there"))
+                    .help("the file changed: read it again")
+                    .at(base.display().to_string()));
+            }
+            (a.saturating_sub(f.context).max(1), b.saturating_add(f.context).min(total))
+        }
+        None => (1, total),
+    };
+    let mut truncated = false;
+    if total > 0 && to - from + 1 > MAX_LINES as u32 {
+        to = from + MAX_LINES as u32 - 1;
+        truncated = true;
+    }
+    if total == 0 {
+        from = 0;
+        to = 0;
+    }
+    let spans = if f.syntax && !binary { syntax::highlight(&path, &text, MAX_COLOR) } else { None };
+    let mut hunks = Vec::new();
+    if total > 0 {
+        let len = to - from + 1;
+        let lines = (from..=to)
+            .map(|n| diff::Line { kind: ' ', old: Some(n), new: Some(n), text: all[n as usize - 1].to_string() })
+            .collect();
+        let h = diff::Hunk {
+            header: format!("@@ -{from},{len} +{from},{len} @@"),
+            section: String::new(),
+            old_start: from,
+            old_lines: len,
+            new_start: from,
+            new_lines: len,
+            lines,
+        };
+        let mut budget = usize::MAX;
+        hunks.push(json!({
+            "header": h.header,
+            "section": h.section,
+            "old_start": h.old_start,
+            "old_lines": h.old_lines,
+            "new_start": h.new_start,
+            "new_lines": h.new_lines,
+            "lines": lines_json(&h, f, spans.as_ref(), spans.as_ref(), &mut budget),
+        }));
+    }
+    Ok(json!({
+        "rift": 1,
+        "kind": "show",
+        "root": dir.display().to_string(),
+        "path": path,
+        "file": { "path": path, "old_path": Value::Null, "status": " ", "add": 0, "del": 0, "binary": binary },
+        "language": syntax::language(&path),
+        "lines": total,
+        "binary": binary,
+        "truncated": truncated,
+        "patch": Value::Null,
+        "hunks": hunks,
+        "error": Value::Null,
+    }))
+}
+
+/// The places a piece of text names, the way agents and tools write them:
+/// `src/app.ts:12`, `src/app.ts:12-20`, `src/app.ts:12:5`, or a link's
+/// `src/app.ts#L12-L20`. A place is kept only when that file is in one of
+/// the folders; the rest of its line is its note. This is how an agent's
+/// reply about the code becomes places the panel can open, with nothing
+/// for the agent to learn.
+fn do_places(f: &Flags) -> Result<Value> {
+    let path = f.text.clone().ok_or_else(|| Error::new(Code::BadArgs, "--text names the file holding the text"))?;
+    let text = read_file(&path)?;
+    if f.roots.is_empty() {
+        return Err(Error::new(Code::BadArgs, "--root says which folder the places are in"));
+    }
+    let mut bases = Vec::new();
+    for r in &f.roots {
+        let dir = run::folder(r)?;
+        let (base, _) = base_of(&dir)?;
+        bases.push((dir, base));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let found = spots(line);
+        if found.is_empty() {
+            continue;
+        }
+        let note = note_of(line, &found);
+        for s in &found {
+            let Some((dir, rel)) = locate(&bases, &s.file) else { continue };
+            if !seen.insert((dir.clone(), rel.clone(), s.first, s.last)) {
+                continue;
+            }
+            out.push(json!({
+                "root": dir,
+                "file": rel,
+                "lines": [s.first, s.last],
+                "note": note,
+            }));
+        }
+    }
+    Ok(json!({ "rift": 1, "kind": "places", "places": out, "error": Value::Null }))
+}
+
+/// One `file:line` in a line of text, and where it was in that line.
+#[derive(Debug, PartialEq)]
+struct Spot {
+    file: String,
+    first: u32,
+    last: u32,
+    start: usize,
+    end: usize,
+}
+
+/// The `file:line` places in one line of text.
+fn spots(line: &str) -> Vec<Spot> {
+    let stop = |c: char| c.is_whitespace() || "`'\"()[]<>,;|*".contains(c);
+    let mut out = Vec::new();
+    let mut from: Option<usize> = None;
+    // Walked by characters, so a separator that takes several bytes (a
+    // no-break space) can't put an offset inside a character.
+    for (i, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+        if !stop(c) {
+            from.get_or_insert(i);
+            continue;
+        }
+        let Some(start) = from.take() else { continue };
+        let word = line[start..i].trim_end_matches(['.', ':', '!', '?']);
+        if word.is_empty() || word.contains("://") {
+            continue;
+        }
+        if let Some((file, first, last)) = spot(word) {
+            out.push(Spot { file, first, last, start, end: start + word.len() });
+        }
+    }
+    out
+}
+
+/// "src/app.ts:12", "src/app.ts:12-20", "src/app.ts:12:5", "src/app.ts#L12-L20".
+fn spot(word: &str) -> Option<(String, u32, u32)> {
+    let (file, rest) = if let Some((file, rest)) = word.split_once("#L") {
+        (file, rest.replace("-L", "-"))
+    } else {
+        let at = word.find(':')?;
+        (&word[..at], word[at + 1..].replace("..", "-"))
+    };
+    // A file looks like one: a dot or a slash in its name, nothing odd.
+    if file.is_empty() || !(file.contains('.') || file.contains('/')) || file.contains(':') || file.contains('\\') {
+        return None;
+    }
+    if file.chars().all(|c| c == '.' || c == '/') {
+        return None;
+    }
+    // "12", "12-20", "12:5" (a column), "12:5-20:1".
+    let mut nums = rest.split(['-', '\u{2013}']);
+    let first = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
+    let last = match nums.next() {
+        Some(b) => b.split(':').next()?.parse::<u32>().ok()?,
+        None => first,
+    };
+    if nums.next().is_some() || first == 0 {
+        return None;
+    }
+    Some((file.to_string(), first, last.max(first)))
+}
+
+/// The rest of a line once its places are out: what it says about them.
+fn note_of(line: &str, found: &[Spot]) -> Value {
+    let mut rest = String::new();
+    let mut at = 0usize;
+    for s in found {
+        if s.start >= at && s.start <= line.len() {
+            rest.push_str(&line[at..s.start]);
+            at = s.end.min(line.len());
+        }
+    }
+    rest.push_str(&line[at.min(line.len())..]);
+    // A Markdown link whose target was the place: "[the export]()" reads as
+    // "the export".
+    while let Some(i) = rest.find("]()") {
+        match rest[..i].rfind('[') {
+            Some(j) => {
+                rest.replace_range(i..i + 3, "");
+                rest.replace_range(j..j + 1, "");
+            }
+            None => rest.replace_range(i..i + 3, ""),
+        }
+    }
+    let rest = rest.replace("``", "").replace(" ,", ",").replace(" .", ".");
+    // Markdown's list marks, the dashes and colons that join a place to its
+    // words, and the backticks and brackets left around it.
+    let junk = |c: char| c.is_whitespace() || "-*\u{2014}\u{2013}:`()[]<>,;|#".contains(c);
+    let clean = rest.trim_matches(junk);
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
+    if clean.is_empty() {
+        Value::Null
+    } else {
+        Value::from(clean)
+    }
+}
+
+/// Which folder holds FILE, and its path inside that folder's top. A path
+/// that starts with the folder itself is made relative; `./`, `a/` and `b/`
+/// (what a diff puts in front) are tried without.
+fn locate(bases: &[(std::path::PathBuf, std::path::PathBuf)], file: &str) -> Option<(String, String)> {
+    for (dir, base) in bases {
+        let mut tries: Vec<String> = Vec::new();
+        let given = file.trim_start_matches("./");
+        if given.starts_with('/') {
+            // A whole path: its real one, so a link on the way (macOS's /var
+            // is /private/var) doesn't hide that it is in the folder.
+            if let Ok(real) = std::path::Path::new(given).canonicalize() {
+                if let Ok(rel) = real.strip_prefix(base) {
+                    tries.push(rel.display().to_string());
+                }
+            }
+        } else {
+            tries.push(given.to_string());
+            for pre in ["a/", "b/"] {
+                if let Some(rel) = given.strip_prefix(pre) {
+                    tries.push(rel.to_string());
+                }
+            }
+            // From a subfolder: the path may be relative to it.
+            if let Ok(sub) = dir.strip_prefix(base) {
+                let sub = sub.display().to_string();
+                if !sub.is_empty() {
+                    tries.push(format!("{sub}/{given}"));
+                }
+            }
+        }
+        for rel in tries {
+            if inside(&rel).is_ok() && base.join(&rel).is_file() {
+                return Some((dir.display().to_string(), rel));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_range_of_lines() {
+        assert_eq!(line_range("10-20"), Some((10, 20)));
+        assert_eq!(line_range("12"), Some((12, 12)));
+        assert_eq!(line_range("10\u{2013}20"), Some((10, 20)));
+        assert_eq!(line_range("0"), None);
+        assert_eq!(line_range("20-10"), None);
+        assert_eq!(line_range("x"), None);
+    }
+
+    #[test]
+    fn finds_the_places_a_line_of_text_names() {
+        let at = |line: &str| spots(line).into_iter().map(|s| (s.file, s.first, s.last)).collect::<Vec<_>>();
+        assert_eq!(at("see src/app.ts:12 for it"), vec![("src/app.ts".into(), 12, 12)]);
+        assert_eq!(at("- `src/parse.rs:10-14` \u{2014} off by one"), vec![("src/parse.rs".into(), 10, 14)]);
+        assert_eq!(at("main.rs:3:7: error"), vec![("main.rs".into(), 3, 3)]);
+        assert_eq!(at("[x](src/a.rs#L5-L9)"), vec![("src/a.rs".into(), 5, 9)]);
+        assert_eq!(at("two: a.rs:1, b/c.rs:2."), vec![("a.rs".into(), 1, 1), ("b/c.rs".into(), 2, 2)]);
+        assert_eq!(at("lib.rs:4..9"), vec![("lib.rs".into(), 4, 9)], "Rust's own way of writing a range");
+        // A separator that takes several bytes doesn't throw the offsets off.
+        let odd = "\u{a0}a.rs:1\u{a0}\u{2014} ok";
+        assert_eq!(at(odd), vec![("a.rs".into(), 1, 1)]);
+        assert_eq!(note_of(odd, &spots(odd)), Value::from("ok"));
+        // Not places: a time, a URL, a ratio, a word with a colon.
+        assert!(at("at 10:30 today").is_empty());
+        assert!(at("https://x.dev/a.rs:12").is_empty());
+        assert!(at("note: this is fine").is_empty());
+        assert!(at("a.rs:0").is_empty());
+    }
+
+    #[test]
+    fn a_places_note_is_the_rest_of_its_line() {
+        let note = |line: &str| note_of(line, &spots(line));
+        assert_eq!(note("- `src/parse.rs:10` \u{2014} off by one"), Value::from("off by one"));
+        assert_eq!(note("src/lib.rs:44-50: missing check"), Value::from("missing check"));
+        assert_eq!(note("src/lib.rs:44"), Value::Null);
+    }
 }

@@ -36,7 +36,7 @@ an agent can see what to fill in without being told.
 
 | Field | What it is |
 |---|---|
-| `file` | the path inside the folder being reviewed; never absolute, never with `..` in it |
+| `file` | the path inside the folder being reviewed (from the repository's top, as git writes it, when the folder is in one); never absolute, never with `..` in it |
 | `lines` | `[first, last]`, counting from 1, both included |
 | `code` | those lines, as they were when the message was made |
 | `replace_with` | the code to put there instead, or `null` to ask nothing |
@@ -53,6 +53,13 @@ say). Then the message is a change:
   for a few more lines around it.
 
 An empty `replace_with` ("") takes those lines out.
+
+A place with `replace_with` still `null` changes nothing: it points at those
+lines, and its `note` (if any) says something about them. That is how an
+agent leaves a review: the same message back, with notes filled in. Pasted
+into Rift, a message that only points opens its places, each where its code
+is now, with its note beside it. A message can mix the two: the answered
+places are the change, and the others' notes come with it.
 
 ## `change`: a diff somebody made
 
@@ -86,7 +93,14 @@ rift patch   --root DIR --message m.json       # what it would change, nothing c
 rift apply   --root DIR --message m.json       # make the change (all of it or none)
 rift apply   --root DIR --patch undo.diff --reverse    # put it back
 rift propose --root DIR --patch d.diff --from Kiro --note "why"
+rift show    --root DIR --path FILE --lines 10-12   # a file as it is now, drawn like a diff
+rift places  --root DIR --text reply.txt           # the file:line places some text names
 ```
+
+`--root` can be any folder. Inside a repository, paths are read from its top
+(git and `rift scan` write them that way); in a folder that isn't one, from
+the folder itself, and a change lands there too: `git apply` works outside a
+repository, like `patch`.
 
 `rift patch` answers with the change taken apart the same way `rift diff`
 takes one apart, so the panel can show it before anybody says yes, plus
@@ -94,7 +108,11 @@ takes one apart, so the panel can show it before anybody says yes, plus
 hands back what the message said about itself — `from`, `note`, `base`, and
 `notes` (one entry per place that carries a remark) — so the panel can show
 who a change is from and what it is for above the diff. A bare patch has
-none of those, and says so with nulls.
+none of those, and says so with nulls. For a `code` message it also lists
+`places`: each one's `lines` as the message has them, `at` (where its code is
+now, or `null`), and `state`: `here`, `moved` (found by its text), `changed`
+(not there any more), `twice` (no telling which), or `missing` (no such
+file). A message that only points answers with no `files` and its places.
 
 `rift apply` is `git apply` underneath, so a run is all or nothing. It keeps
 the patch it applied under `$TMPDIR/rift-undo/` and names the file in `undo`:
@@ -119,3 +137,21 @@ the message underlined; anywhere else it comes back as JSON:
   "message": "no \"kind\" in this message",
   "help": "\"code\" (some lines of a file) or \"change\" (a diff)", "at": null }
 ```
+
+## Places in plain text
+
+An agent's reply often names places the way compilers do. `rift places`
+reads them out of any text, so pasting a reply into Rift's list of files
+opens what it talks about, with nothing for the agent to learn:
+
+| Written as | Means |
+|---|---|
+| `src/app.ts:12` | line 12 |
+| `src/app.ts:12-20`, `12–20`, `12..20` | lines 12 to 20 |
+| `src/app.ts:12:5` | line 12 (the column is dropped) |
+| `src/app.ts#L12-L20` | lines 12 to 20, as a link writes it |
+
+A place is kept only when that file is in one of the `--root` folders (a
+whole path inside one is fine). The rest of its line is its note, so
+`- src/app.ts:12 — off by one` is line 12 with the note "off by one". Times
+(`10:30`), links (`https://…`) and words before a colon aren't places.

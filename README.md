@@ -20,6 +20,8 @@ panel stays a panel.
 ```
 rift scan --root DIR [--root DIR...]     what changed, per folder
 rift diff --root DIR --path FILE         one file's diff, coloured
+rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
+rift places --root DIR --text FILE       the file:line places some text names
 rift version
 ```
 
@@ -34,7 +36,7 @@ rift version
 
 A folder that isn't a git repository is not a mistake: it comes back with no
 repository and no files, because changes get into such a folder through Rift
-itself.
+itself (`rift apply` works there too, with `git apply` acting as `patch`).
 
 ## What it answers
 

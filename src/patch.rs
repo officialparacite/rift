@@ -7,7 +7,6 @@
 use crate::err::{Code, Error, Result};
 use crate::proto::{Message, Place};
 use crate::run::{git_write, Out};
-use crate::scan::Repo;
 use std::path::{Path, PathBuf};
 
 /// A message turned into the patch it would apply. A `code` message with
@@ -22,13 +21,9 @@ pub fn of(root: &Path, message: &Message) -> Result<String> {
         Message::Code { places } => {
             let mut text = String::new();
             for place in places {
-                let Some(new) = place.replace_with.as_deref() else {
-                    return Err(Error::new(
-                        Code::BadMessage,
-                        format!("nothing to put in {} lines {}-{}", place.file, place.first, place.last),
-                    )
-                    .help("an answer fills in \"replace_with\" with the code to put there"));
-                };
+                // A place with no answer points at some lines (and may say
+                // something about them in its note): it changes nothing.
+                let Some(new) = place.replace_with.as_deref() else { continue };
                 text.push_str(&one(root, place, new)?);
             }
             Ok(text)
@@ -36,62 +31,95 @@ pub fn of(root: &Path, message: &Message) -> Result<String> {
     }
 }
 
+/// The refusal for a message that changes nothing, said about its first
+/// place, for `rift apply` (`rift patch` answers with the places instead).
+pub fn nothing_in(places: &[Place]) -> Error {
+    let what = places
+        .first()
+        .map(|p| format!("nothing to put in {} lines {}-{}", p.file, p.first, p.last))
+        .unwrap_or_else(|| "that message has no places".to_string());
+    Error::new(Code::BadMessage, what).help("an answer fills in \"replace_with\" with the code to put there")
+}
+
 /// A patch for one place: the lines as the file has them now, out; the code
 /// the message brought, in.
+/// Where a place's code is in the file now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// At the lines the message says (first, last, counting from 1).
+    Here(usize, usize),
+    /// Somewhere else: found by its text, once.
+    Moved(usize, usize),
+    /// Not in the file any more: it changed since the message was made.
+    Gone,
+    /// In the file more than once now, so there's no telling which.
+    Twice(usize),
+}
+
+/// Finds a place's code in LINES (the file as it is now). A place with no
+/// code is wherever its line numbers say. The message carries the lines as
+/// they were: if the file still has them where it says, that's where they
+/// are; if the code moved, it is found by its text (as git apply finds a hunk
+/// at an offset); if it changed, it isn't guessed at.
+pub fn find(lines: &[&str], place: &Place) -> Found {
+    let (first, last) = (place.first as usize, (place.last as usize).min(lines.len()));
+    let want = if place.code.is_empty() { Vec::new() } else { split(&place.code) };
+    if want.is_empty() {
+        // No code to look for: its numbers say, if the file still has them.
+        return if first >= 1 && first <= lines.len() { Found::Here(first, last.max(first)) } else { Found::Gone };
+    }
+    if lines.get(first.saturating_sub(1)..last).map(|here| here == want.as_slice()).unwrap_or(false) {
+        return Found::Here(first, last);
+    }
+    if want.len() > lines.len() {
+        return Found::Gone;
+    }
+    let room = lines.len() - want.len() + 1;
+    let found: Vec<usize> = (1..=room).filter(|&i| lines[i - 1..i - 1 + want.len()] == want[..]).collect();
+    match found.len() {
+        0 => Found::Gone,
+        1 => Found::Moved(found[0], found[0] + want.len() - 1),
+        n => Found::Twice(n),
+    }
+}
+
+/// The file a place names, read from the folder.
+pub fn read_place(root: &Path, file: &str) -> Result<String> {
+    std::fs::read_to_string(root.join(file))
+        .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {file}: {e}")).at(root.display().to_string()))
+}
+
 fn one(root: &Path, place: &Place, new: &str) -> Result<String> {
-    let path = root.join(&place.file);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        Error::new(Code::NoSuchFile, format!("can't read {}: {e}", place.file)).at(root.display().to_string())
-    })?;
+    let text = read_place(root, &place.file)?;
     let lines: Vec<&str> = split(&text);
-    let (first, last) = (place.first as usize, place.last as usize);
-    if first > lines.len() {
+    if place.first as usize > lines.len() {
         return Err(Error::new(
             Code::BadMessage,
-            format!("{} has {} lines, so line {} isn't there", place.file, lines.len(), first),
+            format!("{} has {} lines, so line {} isn't there", place.file, lines.len(), place.first),
         )
         .help("the file changed since the message was made: read it again"));
     }
-    let mut last = last.min(lines.len());
-    let mut first = first;
-    // The message carries the lines as they were. If the file still has them
-    // where it says, the change goes there; if the code moved, it is found by
-    // its text (as git apply finds a hunk at an offset); if it changed, the
-    // change is refused rather than put in the wrong place.
-    let want = if place.code.is_empty() { Vec::new() } else { split(&place.code) };
-    if !want.is_empty() && lines.get(first - 1..last).map(|here| here != want.as_slice()).unwrap_or(true) {
-        let room = lines.len().saturating_sub(want.len()) + 1;
-        let found: Vec<usize> = (1..=room).filter(|&i| lines[i - 1..i - 1 + want.len()] == want[..]).collect();
-        match found.len() {
-            1 => {
-                first = found[0];
-                last = first + want.len() - 1;
-            }
-            0 => {
-                return Err(Error::new(
-                    Code::ApplyFailed,
-                    format!("those lines in {} aren't there any more", place.file),
-                )
+    let (first, last) = match find(&lines, place) {
+        Found::Here(a, b) | Found::Moved(a, b) => (a, b),
+        Found::Gone => {
+            return Err(Error::new(Code::ApplyFailed, format!("those lines in {} aren't there any more", place.file))
                 .help("they changed since the message was made: open the file again and send the new ones")
                 .at(root.display().to_string()))
-            }
-            n => {
-                return Err(Error::new(
-                    Code::ApplyFailed,
-                    format!("those lines are in {} {n} times now, so Rift can't tell which to change", place.file),
-                )
-                .help("send a few more lines around them, so there is only one place they fit")
-                .at(root.display().to_string()))
-            }
         }
-    }
+        Found::Twice(n) => {
+            return Err(Error::new(
+                Code::ApplyFailed,
+                format!("those lines are in {} {n} times now, so Rift can't tell which to change", place.file),
+            )
+            .help("send a few more lines around them, so there is only one place they fit")
+            .at(root.display().to_string()))
+        }
+    };
     let old: Vec<&str> = lines[first - 1..last].to_vec();
     // The code a message carries may be written with or without a last
     // newline, and an empty replacement deletes the lines.
     let added: Vec<&str> = if new.is_empty() { Vec::new() } else { split(new) };
     let mut out = format!("--- a/{0}\n+++ b/{0}\n", place.file);
-    let (first, last) = (first, last);
-    let _ = last;
     out.push_str(&format!("@@ -{},{} +{},{} @@\n", first, old.len(), first, added.len()));
     for line in &old {
         out.push('-');
@@ -107,7 +135,7 @@ fn one(root: &Path, place: &Place, new: &str) -> Result<String> {
 }
 
 /// Lines without the trailing empty piece a last newline leaves.
-fn split(text: &str) -> Vec<&str> {
+pub fn split(text: &str) -> Vec<&str> {
     let body = text.strip_suffix('\n').unwrap_or(text);
     if body.is_empty() {
         return Vec::new();
@@ -276,10 +304,11 @@ pub fn keep_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Applies a patch to a repository, all of it or none. `reverse` undoes one.
-/// `check` only asks whether it would land.
-pub fn apply(repo: &Repo, patch: &str, reverse: bool, check: bool) -> Result<Out> {
-    let dir = &repo.top;
+/// Applies a patch in DIR (a repository's top, or a folder that isn't in
+/// one: git apply works there too, like patch), all of it or none.
+/// `reverse` undoes one; `check` only asks whether it would land. git itself
+/// refuses a path that leads out of DIR.
+pub fn apply(dir: &Path, patch: &str, reverse: bool, check: bool) -> Result<Out> {
     let file = write_temp(patch)?;
     let mut args: Vec<String> = vec!["apply".into()];
     if check {
@@ -448,9 +477,29 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
     fn a_code_message_with_no_answer_in_it_is_not_a_change() {
         let dir = tempdir();
         let place = Place { file: "a.txt".into(), first: 1, last: 1, code: "one".into(), replace_with: None, note: None };
-        let e = of(&dir, &Message::Code { places: vec![place] }).unwrap_err();
-        assert!(e.message.contains("nothing to put in"), "{}", e.message);
+        // It points at the lines; it isn't a change, so there is no patch,
+        // and apply's refusal says what an answer looks like.
+        assert_eq!(of(&dir, &Message::Code { places: vec![place.clone()] }).unwrap(), "");
+        let e = nothing_in(&[place]);
+        assert!(e.message.contains("nothing to put in a.txt lines 1-1"), "{}", e.message);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_a_places_code_where_it_is_now() {
+        let lines = ["a", "b", "c", "b", "d"];
+        let at = |first: u32, last: u32, code: &str| {
+            find(&lines, &Place { file: "x".into(), first, last, code: code.into(), replace_with: None, note: None })
+        };
+        assert_eq!(at(3, 3, "c"), Found::Here(3, 3));
+        assert_eq!(at(1, 1, "c"), Found::Moved(3, 3), "moved");
+        assert_eq!(at(1, 2, "c\nb"), Found::Moved(3, 4), "a block moves as one");
+        assert_eq!(at(1, 1, "b"), Found::Twice(2), "in two places now");
+        assert_eq!(at(1, 1, "zzz"), Found::Gone);
+        assert_eq!(at(2, 2, ""), Found::Here(2, 2), "no code: its numbers say");
+        // Code longer than the whole file isn't there (and doesn't panic).
+        assert_eq!(at(1, 6, "a\nb\nc\nb\nd\ne"), Found::Gone);
+        assert_eq!(at(9, 9, "a\nb\nc\nb\nd\ne\nf"), Found::Gone);
     }
 
     fn tempdir() -> PathBuf {
