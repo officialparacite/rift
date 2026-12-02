@@ -64,6 +64,26 @@ Colours come from each version of the file as a whole, not from the diff's own
 lines, because a quote or a comment that opened higher up decides what the
 lines under it are.
 
+## Messages, and making changes
+
+What leaves the panel and comes back is a small JSON message, written up in
+[docs/protocol.md](docs/protocol.md). Nothing depends on an agent knowing it:
+an agent learns the shape from the message it was handed, and a plain diff you
+paste is taken as yours.
+
+```
+rift check   --message m.json              is this a message, and what does it say?
+rift patch   --root DIR --message m.json   what it would change, nothing changed yet
+rift apply   --root DIR --message m.json   make the change (all of it or none)
+rift apply   --root DIR --patch u.diff --reverse    put it back
+rift propose --root DIR --patch d.diff --from Kiro  a diff as a message
+```
+
+Changes are made with `git apply`, so a run is all or nothing, code that moved
+is still found, and code that changed under you is refused instead of mangled.
+The patch that was applied is kept in `$TMPDIR/rift-undo/`: run backwards, it
+is the undo.
+
 ## When it can't
 
 Every refusal carries a short code (`no_folder`, `not_a_repo`, `no_such_file`,
@@ -74,14 +94,15 @@ comes back as JSON, so the panel can show it without reading prose.
 ## Tests
 
 ```
-cargo test             the parsing, the words, the colours (no git, no files)
+cargo test             the parsing, the words, the colours, the messages (no git, no files)
 python3 tests/e2e.py   the real binary on real repositories in a temp folder
 ```
 
 The end-to-end tests make repositories with git, change files, run `rift` and
 check the answers against what git says: every kind of change, a repository
 with no commit, a detached head, names with spaces, quotes and accents, CRLF
-files, a file with no newline at the end, a 400-file change, and every way it
+files, a file with no newline at the end, a 400-file change, messages read and
+applied (and put back), code that moved or changed under you, and every way it
 can refuse.
 
 ## Before this

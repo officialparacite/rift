@@ -7,9 +7,15 @@
 //!
 //!     rift scan --root DIR [--root DIR...] [--source worktree|commit --rev REV]
 //!     rift diff --root DIR --path FILE [--source ...] [--context N] [--no-syntax]
+//!     rift check --message FILE
+//!     rift patch --root DIR (--message FILE | --patch FILE)
+//!     rift apply --root DIR --patch FILE [--only PATH] [--reverse] [--check]
+//!     rift propose --root DIR --patch FILE --from NAME [--note TEXT]
 //!     rift version
 mod diff;
 mod err;
+mod patch;
+mod proto;
 mod run;
 mod scan;
 mod syntax;
@@ -63,6 +69,15 @@ struct Flags {
     syntax: bool,
     words: bool,
     json: bool,
+    /// A rift message, a patch, who a change is from, its note, and the files
+    /// of a patch to take (the rest are left out).
+    message: Option<String>,
+    patch: Option<String>,
+    from: Option<String>,
+    note: Option<String>,
+    only: Vec<String>,
+    reverse: bool,
+    check: bool,
 }
 
 impl Flags {
@@ -76,6 +91,13 @@ impl Flags {
             syntax: true,
             words: true,
             json: false,
+            message: None,
+            patch: None,
+            from: None,
+            note: None,
+            only: Vec::new(),
+            reverse: false,
+            check: false,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -99,6 +121,13 @@ impl Flags {
                         .parse()
                         .map_err(|_| Error::new(Code::BadArgs, format!("--context wants a number, not {v}")))?;
                 }
+                "--message" => f.message = Some(value("--message")?),
+                "--patch" => f.patch = Some(value("--patch")?),
+                "--from" => f.from = Some(value("--from")?),
+                "--note" => f.note = Some(value("--note")?),
+                "--only" => f.only.push(value("--only")?),
+                "--reverse" => f.reverse = true,
+                "--check" => f.check = true,
                 "--no-syntax" => f.syntax = false,
                 "--no-words" => f.words = false,
                 "--json" => f.json = true,
@@ -146,6 +175,10 @@ rift reads what changed in a folder and writes it as JSON.
 
   rift scan --root DIR [--root DIR...]     what changed, per folder
   rift diff --root DIR --path FILE         one file's diff, coloured
+  rift check --message FILE                is this a rift message?
+  rift patch --root DIR --message FILE     what that message would change
+  rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
+  rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
   rift version
 
 Options
@@ -155,19 +188,27 @@ Options
   --no-syntax         skip the colours
   --no-words          skip the marks on the words that changed
   --json              JSON even in a terminal
+  --only PATH         (apply) only this file of the patch; repeat it
+  --check             (apply) would it land? change nothing
+  --reverse           (apply) undo it
+  --note TEXT         (propose) what the change is for
 ";
 
 fn work(f: Flags) -> Result<Value> {
     match f.cmd.as_str() {
         "scan" => do_scan(&f),
         "diff" => do_diff(&f),
+        "check" => do_check(&f),
+        "patch" => do_patch(&f),
+        "apply" => do_apply(&f),
+        "propose" | "wrap" => do_propose(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
         "help" => {
             print!("{HELP}");
             Ok(json!({ "rift": 1, "kind": "help", "version": VERSION }))
         }
         other => Err(Error::new(Code::BadArgs, format!("no such command: {other}"))
-            .help("scan, diff or version; rift --help explains them")),
+            .help("scan, diff, check, patch, apply, propose or version; rift --help explains them")),
     }
 }
 
@@ -318,52 +359,17 @@ fn do_diff(f: &Flags) -> Result<Value> {
     let language = syntax::language(&file.path);
 
     let mut out_hunks = Vec::new();
-    let mut shown = 0usize;
+    let mut budget = MAX_LINES;
     let mut truncated = false;
     for h in &hunks {
-        if shown >= MAX_LINES {
+        if budget == 0 {
             truncated = true;
             break;
         }
-        // Which words changed, for the pairs of lines that replace each other.
-        let mut words: Vec<Vec<(usize, usize)>> = vec![Vec::new(); h.lines.len()];
-        if f.words {
-            for (a, b) in diff::pairs(h) {
-                if let Some((left, right)) = diff::changed_words(&h.lines[a].text, &h.lines[b].text) {
-                    words[a] = left;
-                    words[b] = right;
-                }
-            }
-        }
-        let mut lines = Vec::new();
-        for (i, line) in h.lines.iter().enumerate() {
-            if shown >= MAX_LINES {
-                truncated = true;
-                break;
-            }
-            shown += 1;
-            let (text, cut) = clip(&line.text);
-            let spans: &[syntax::Span] = if cut {
-                &[]
-            } else {
-                match line.kind {
-                    '-' => pick(&old_spans, line.old),
-                    _ => pick(&new_spans, line.new),
-                }
-            };
-            let parts = diff::parts(&text, spans, &words[i]);
-            lines.push(json!({
-                "kind": line.kind.to_string(),
-                "old": line.old,
-                "new": line.new,
-                "text": text,
-                "cut": cut,
-                "parts": parts.iter().map(|p| json!({
-                    "text": p.text,
-                    "class": p.class,
-                    "word": p.word,
-                })).collect::<Vec<_>>(),
-            }));
+        let before = budget;
+        let lines = lines_json(h, f, old_spans.as_ref(), new_spans.as_ref(), &mut budget);
+        if lines.len() < h.lines.len() || (before == budget && !h.lines.is_empty()) {
+            truncated = true;
         }
         out_hunks.push(json!({
             "header": h.header,
@@ -390,8 +396,61 @@ fn do_diff(f: &Flags) -> Result<Value> {
     }))
 }
 
+/// One hunk's lines: which words changed inside each changed pair, the
+/// colours each line's pieces carry, and the line cut into those pieces.
+/// `budget` is how many lines may still be sent, so one enormous diff can't
+/// fill the window's memory.
+fn lines_json(
+    h: &diff::Hunk,
+    f: &Flags,
+    old_spans: Option<&Vec<Vec<syntax::Span>>>,
+    new_spans: Option<&Vec<Vec<syntax::Span>>>,
+    budget: &mut usize,
+) -> Vec<Value> {
+    // Which words changed, for the pairs of lines that replace each other.
+    let mut words: Vec<Vec<(usize, usize)>> = vec![Vec::new(); h.lines.len()];
+    if f.words {
+        for (a, b) in diff::pairs(h) {
+            if let Some((left, right)) = diff::changed_words(&h.lines[a].text, &h.lines[b].text) {
+                words[a] = left;
+                words[b] = right;
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for (i, line) in h.lines.iter().enumerate() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let (text, cut) = clip(&line.text);
+        let spans: &[syntax::Span] = if cut {
+            &[]
+        } else {
+            match line.kind {
+                '-' => pick_in(old_spans, line.old),
+                _ => pick_in(new_spans, line.new),
+            }
+        };
+        let parts = diff::parts(&text, spans, &words[i]);
+        lines.push(json!({
+            "kind": line.kind.to_string(),
+            "old": line.old,
+            "new": line.new,
+            "text": text,
+            "cut": cut,
+            "parts": parts.iter().map(|p| json!({
+                "text": p.text,
+                "class": p.class,
+                "word": p.word,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    lines
+}
+
 /// A line's colours, by its number in that version of the file.
-fn pick<'a>(spans: &'a Option<Vec<Vec<syntax::Span>>>, number: Option<u32>) -> &'a [syntax::Span] {
+fn pick_in<'a>(spans: Option<&'a Vec<Vec<syntax::Span>>>, number: Option<u32>) -> &'a [syntax::Span] {
     let Some(all) = spans else { return &[] };
     let Some(n) = number else { return &[] };
     let i = (n as usize).saturating_sub(1);
@@ -406,4 +465,173 @@ fn clip(text: &str) -> (String, bool) {
     let mut out: String = text.chars().take(MAX_COLS).collect();
     out.push('\u{2026}');
     (out, true)
+}
+
+// ---------------------------------------------------------------- messages and changes
+
+/// Reads a rift message from a file, with the file's name in any complaint.
+fn message_of(f: &Flags) -> Result<(String, proto::Message)> {
+    let path = f
+        .message
+        .clone()
+        .ok_or_else(|| Error::new(Code::BadArgs, "--message names the file holding the message"))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let m = proto::read(&name, &text)?;
+    Ok((text, m))
+}
+
+/// Is this a rift message, and what does it say? Nothing is read or written
+/// in the repository: this is the judge of the format, for a panel or an
+/// agent to ask before it trusts one.
+fn do_check(f: &Flags) -> Result<Value> {
+    let (_, m) = message_of(f)?;
+    Ok(match m {
+        proto::Message::Code { places } => json!({
+            "rift": 1, "kind": "check", "message": "code",
+            "places": places.iter().map(|p| json!({
+                "file": p.file, "lines": [p.first, p.last], "code": p.code,
+                "replace_with": p.replace_with, "note": p.note,
+                "answered": p.replace_with.is_some() || p.note.is_some(),
+            })).collect::<Vec<_>>(),
+        }),
+        proto::Message::Change { from, root, note, base, diff } => json!({
+            "rift": 1, "kind": "check", "message": "change",
+            "from": from, "root": root, "note": note, "base": base,
+            "files": patch::files_in(&diff), "lines": diff.lines().count(),
+        }),
+    })
+}
+
+/// What a message or a patch would change, as a diff taken apart the same way
+/// `rift diff` takes one apart, so the panel can show it before anybody says
+/// yes. Nothing is changed here.
+fn do_patch(f: &Flags) -> Result<Value> {
+    let dir = run::folder(&f.root()?)?;
+    let text = if let Some(path) = &f.patch {
+        std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
+    } else {
+        let (_, m) = message_of(f)?;
+        patch::of(&dir, &m)?.text
+    };
+    if text.trim().is_empty() {
+        return Err(Error::new(Code::BadMessage, "that patch is empty").help("a unified diff, as git writes one"));
+    }
+    let repo = scan::repo_at(&dir)?;
+    let files = patch::files_in(&text);
+    // Would it land? git says, before anything is changed.
+    let (lands, why) = match &repo {
+        Some(r) => match patch::apply(r, &text, false, true) {
+            Ok(_) => (true, Value::Null),
+            Err(e) => (false, e.json()),
+        },
+        None => (false, Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
+            .help("Rift makes changes through git, so the folder has to be in a repository").json()),
+    };
+    Ok(json!({
+        "rift": 1,
+        "kind": "patch",
+        "root": dir.display().to_string(),
+        "files": files.iter().map(|path| file_patch(&text, path, f)).collect::<Vec<_>>(),
+        "patch": text,
+        "lands": lands,
+        "why": why,
+        "error": Value::Null,
+    }))
+}
+
+/// One file's part of a patch, with its lines taken apart (and coloured
+/// against the file as it is now, which is what the change is against).
+fn file_patch(text: &str, path: &str, f: &Flags) -> Value {
+    let mine = patch::only(text, &[path.to_string()]);
+    let hunks = diff::parse(&mine);
+    let add: usize = hunks.iter().map(|h| h.lines.iter().filter(|l| l.kind == '+').count()).sum();
+    let del: usize = hunks.iter().map(|h| h.lines.iter().filter(|l| l.kind == '-').count()).sum();
+    json!({
+        "path": path,
+        "add": add,
+        "del": del,
+        "hunks": hunks.iter().map(|h| json!({
+            "header": h.header,
+            "section": h.section,
+            "old_start": h.old_start,
+            "old_lines": h.old_lines,
+            "new_start": h.new_start,
+            "new_lines": h.new_lines,
+            "lines": lines_json(h, f, None, None, &mut usize::MAX.clone()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Makes the change, all of it or none (that is `git apply`), and keeps the
+/// patch so it can be undone. `--only` leaves the other files out, `--check`
+/// changes nothing and `--reverse` puts a change back.
+fn do_apply(f: &Flags) -> Result<Value> {
+    let dir = run::folder(&f.root()?)?;
+    let repo = scan::repo_at(&dir)?.ok_or_else(|| {
+        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
+            .help("Rift makes changes through git, so the folder has to be in a repository")
+    })?;
+    let whole = if let Some(path) = &f.patch {
+        std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
+    } else {
+        let (_, m) = message_of(f)?;
+        patch::of(&dir, &m)?.text
+    };
+    let text = if f.only.is_empty() { whole.clone() } else { patch::only(&whole, &f.only) };
+    if text.trim().is_empty() {
+        return Err(Error::new(
+            Code::BadMessage,
+            if f.only.is_empty() { "that patch is empty".to_string() } else { format!("the patch has nothing for {}", f.only.join(", ")) },
+        )
+        .help("rift patch lists the files a patch touches"));
+    }
+    patch::apply(&repo, &text, f.reverse, true)?;
+    if f.check {
+        return Ok(json!({ "rift": 1, "kind": "applied", "checked": true, "root": repo.top.display().to_string(),
+            "files": patch::files_in(&text), "undo": Value::Null, "error": Value::Null }));
+    }
+    patch::apply(&repo, &text, f.reverse, false)?;
+    // The patch itself is the undo: applied backwards, it puts everything
+    // back exactly. It goes in /tmp, which a restart is allowed to forget.
+    let undo = patch::remember(&text)?;
+    Ok(json!({
+        "rift": 1,
+        "kind": "applied",
+        "checked": false,
+        "reverse": f.reverse,
+        "root": repo.top.display().to_string(),
+        "files": patch::files_in(&text),
+        "undo": undo.display().to_string(),
+        "error": Value::Null,
+    }))
+}
+
+/// A diff as a rift message, so a script or a tool can hand Rift a change
+/// without touching the files. `--from` says who it is, which is the one
+/// thing a message has to carry that a bare diff doesn't.
+fn do_propose(f: &Flags) -> Result<Value> {
+    let dir = run::folder(&f.root()?)?;
+    let from = f
+        .from
+        .clone()
+        .ok_or_else(|| Error::new(Code::BadArgs, "--from says who the change is from")
+            .help("a name a person will read: \"Kiro\", \"the formatter\""))?;
+    let text = match (&f.patch, &f.message) {
+        (Some(path), _) => std::fs::read_to_string(path)
+            .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?,
+        (None, Some(_)) => {
+            let (_, m) = message_of(f)?;
+            patch::of(&dir, &m)?.text
+        }
+        (None, None) => return Err(Error::new(Code::BadArgs, "--patch names the diff to send")
+            .help("a unified diff; --message takes a rift message instead")),
+    };
+    if text.trim().is_empty() {
+        return Err(Error::new(Code::BadMessage, "that diff is empty").help("a unified diff, as git writes one"));
+    }
+    let repo = scan::repo_at(&dir)?;
+    let base = repo.as_ref().and_then(|r| r.head.clone());
+    Ok(proto::change(&from, &dir.display().to_string(), f.note.as_deref(), base.as_deref(), &text))
 }

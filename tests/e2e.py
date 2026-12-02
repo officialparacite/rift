@@ -409,6 +409,156 @@ try:
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
+
+# ---- Part two: messages, patches and applying them ---------------------------------
+# (The first part's folder is gone by now; this makes its own.)
+TMP2 = tempfile.mkdtemp(prefix="rift-e2e2.")
+try:
+    repo = os.path.join(TMP2, "api")
+    os.makedirs(repo)
+    git(repo, "init", "-q", "-b", "main", ".")
+    write(f"{repo}/a.txt", "one\ntwo\nthree\n")
+    write(f"{repo}/src/app.ts", "const x = 1;\nexport default x;\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "first")
+
+    def msg(obj, name="msg.json"):
+        path = os.path.join(TMP2, name)
+        write(path, json.dumps(obj))
+        return path
+
+    code_msg = {"rift": 1, "kind": "code", "places": [
+        {"file": "a.txt", "lines": [2, 2], "code": "two", "replace_with": "TWO\nand a half", "note": "why not"}]}
+
+    def check_check():
+        out = rift("check", "--message", msg(code_msg))
+        assert out["kind"] == "check" and out["message"] == "code", out
+        assert out["places"][0]["answered"] is True
+        assert out["places"][0]["lines"] == [2, 2]
+        # And the same message without an answer is still a good message.
+        bare = {"rift": 1, "kind": "code", "places": [{"file": "a.txt", "lines": [1, 1], "code": "one",
+                                                       "replace_with": None, "note": None}]}
+        assert rift("check", "--message", msg(bare, "bare.json"))["places"][0]["answered"] is False
+        # What isn't one says why, with a code the panel can act on.
+        for text, want in [("nope", "isn't JSON"), ('{"kind":"code"}', 'no "rift"'),
+                           ('{"rift":1,"kind":"code","places":[{"file":"/etc/passwd","lines":[1,1]}]}', "outside the folder")]:
+            write(os.path.join(TMP2, "bad.json"), text)
+            out = rift("check", "--message", os.path.join(TMP2, "bad.json"), code=1)
+            assert out["code"] == "bad_message" and want in out["message"], (text, out)
+            assert out["help"], out
+
+    ok("check: a message read back, and what isn't one says why", check_check)
+
+    def check_patch():
+        out = rift("patch", "--root", repo, "--message", msg(code_msg))
+        assert out["kind"] == "patch" and out["lands"] is True and out["why"] is None, out
+        assert [f["path"] for f in out["files"]] == ["a.txt"], out["files"]
+        assert (out["files"][0]["add"], out["files"][0]["del"]) == (2, 1), out["files"][0]
+        kinds = [l["kind"] for h in out["files"][0]["hunks"] for l in h["lines"]]
+        assert kinds == ["-", "+", "+"], kinds
+        assert out["patch"].startswith("--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n"), out["patch"]
+        # Nothing changed yet.
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
+
+    ok("patch: what a message would change, taken apart, with nothing changed yet", check_patch)
+
+    def check_apply():
+        out = rift("apply", "--root", repo, "--message", msg(code_msg))
+        assert out["kind"] == "applied" and out["files"] == ["a.txt"], out
+        assert open(f"{repo}/a.txt").read() == "one\nTWO\nand a half\nthree\n"
+        undo = out["undo"]
+        assert os.path.exists(undo), undo
+        # The patch applied backwards is the undo, exactly.
+        back = rift("apply", "--root", repo, "--patch", undo, "--reverse")
+        assert back["reverse"] is True
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n", "undone"
+        # --check changes nothing and says whether it would land.
+        c = rift("apply", "--root", repo, "--message", msg(code_msg), "--check")
+        assert c["checked"] is True and c["undo"] is None
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
+
+    ok("apply: the change made, and the same patch backwards puts it back", check_apply)
+
+    def check_moved_and_changed():
+        # The same message after two lines were added above it: the code moved,
+        # so it still lands, in the right place.
+        write(f"{repo}/a.txt", "new\nalso new\none\ntwo\nthree\n")
+        rift("apply", "--root", repo, "--message", msg(code_msg))
+        assert open(f"{repo}/a.txt").read() == "new\nalso new\none\nTWO\nand a half\nthree\n"
+        # And after those lines changed: refused, not put somewhere wrong.
+        write(f"{repo}/a.txt", "one\nsomething else\nthree\n")
+        out = rift("apply", "--root", repo, "--message", msg(code_msg), code=1)
+        assert out["code"] == "apply_failed" and "aren't there any more" in out["message"], out
+        assert open(f"{repo}/a.txt").read() == "one\nsomething else\nthree\n", "left alone"
+        write(f"{repo}/a.txt", "one\ntwo\nthree\n")
+
+    ok("a change whose code moved still lands; one whose code changed is refused", check_moved_and_changed)
+
+    def check_many_files():
+        patch = ("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n"
+                 "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-const x = 1;\n+const x = 2;\n")
+        path = os.path.join(TMP2, "both.diff")
+        write(path, patch)
+        out = rift("patch", "--root", repo, "--patch", path)
+        assert [f["path"] for f in out["files"]] == ["a.txt", "src/app.ts"], out["files"]
+        # Only one of them: the other is left alone (all or nothing, per run).
+        rift("apply", "--root", repo, "--patch", path, "--only", "src/app.ts")
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n", "left out"
+        assert open(f"{repo}/src/app.ts").read() == "const x = 2;\nexport default x;\n"
+        # Then both: the first still lands, the second is already there, so the
+        # whole run is refused and nothing moves.
+        out = rift("apply", "--root", repo, "--patch", path, code=1)
+        assert out["code"] == "apply_failed", out
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n", "all or nothing"
+        rift("apply", "--root", repo, "--patch", path, "--only", "src/app.ts", "--reverse")
+        assert open(f"{repo}/src/app.ts").read() == "const x = 1;\nexport default x;\n"
+        out = rift("apply", "--root", repo, "--patch", path, "--only", "nothing.txt", code=1)
+        assert "nothing for nothing.txt" in out["message"], out
+
+    ok("a patch across files: all of it or none, and --only leaves the rest alone", check_many_files)
+
+    def check_propose():
+        patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n"
+        path = os.path.join(TMP2, "one.diff")
+        write(path, patch)
+        out = rift("propose", "--root", repo, "--patch", path, "--from", "Kiro", "--note", "shout it")
+        assert out["rift"] == 1 and out["kind"] == "change", out
+        assert out["from"] == "Kiro" and out["note"] == "shout it"
+        assert out["root"].endswith("api") and out["diff"] == patch
+        assert len(out["base"]) == 40, out["base"]
+        # And that message is one Rift reads back and can apply.
+        wrapped = msg(out, "wrapped.json")
+        assert rift("check", "--message", wrapped)["message"] == "change"
+        rift("apply", "--root", repo, "--message", wrapped)
+        assert open(f"{repo}/a.txt").read() == "ONE\ntwo\nthree\n"
+        rift("apply", "--root", repo, "--message", wrapped, "--reverse")
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
+        out = rift("propose", "--root", repo, "--patch", path, code=1)
+        assert "--from says who" in out["message"], out
+
+    ok("propose: a diff wrapped as a message, which Rift reads back and applies", check_propose)
+
+    def check_refusals():
+        write(os.path.join(TMP2, "empty.diff"), "\n")
+        assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"
+        assert rift("patch", "--root", repo, code=1)["code"] == "bad_args"
+        assert rift("apply", "--root", repo, "--message", "/nope.json", code=1)["code"] == "no_such_file"
+        plain = os.path.join(TMP2, "plain")
+        os.makedirs(plain, exist_ok=True)
+        write(f"{plain}/a.txt", "one\n")
+        out = rift("apply", "--root", plain, "--message", msg(code_msg), code=1)
+        assert out["code"] == "not_a_repo", out
+        # A message that names a file outside the folder never gets that far.
+        out = rift("patch", "--root", repo, "--message", msg(
+            {"rift": 1, "kind": "code", "places": [{"file": "../../etc/hosts", "lines": [1, 1], "code": "x",
+                                                    "replace_with": "y"}]}, "out.json"), code=1)
+        assert out["code"] == "bad_message" and "outside the folder" in out["message"], out
+
+    ok("every refusal on the way in: empty, missing, not a repository, a path leading out", check_refusals)
+
+finally:
+    shutil.rmtree(TMP2, ignore_errors=True)
+
 if failed:
     print(f"\n{len(failed)} of {checks} checks failed:")
     for f in failed:

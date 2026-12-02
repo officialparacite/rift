@@ -1,0 +1,114 @@
+# Rift's messages
+
+What leaves the panel and what comes back is JSON with a version on it, so
+neither side has to guess. `rift check` is the judge: if it reads a message,
+Rift will.
+
+**Nothing depends on an agent knowing this.** An agent learns the shape from
+the message it was handed, and a plain diff you paste is taken as yours. The
+format is for the panel, for `rift propose`, and for a tool that wants to hand
+Rift a change on purpose.
+
+Every message starts the same way:
+
+```json
+{ "rift": 1, "kind": "code" | "change" }
+```
+
+`rift` is the version. A message from a newer Rift is refused by name, not
+misread.
+
+## `code`: some lines of a file
+
+What a drag out of Rift carries. The empty slots are where an answer goes, so
+an agent can see what to fill in without being told.
+
+```json
+{ "rift": 1, "kind": "code",
+  "places": [
+    { "file": "src/parse.rs",
+      "lines": [10, 12],
+      "code": "    let x = 1;\n    let y = 2;\n    done(x, y)",
+      "replace_with": null,
+      "note": null }
+  ] }
+```
+
+| Field | What it is |
+|---|---|
+| `file` | the path inside the folder being reviewed; never absolute, never with `..` in it |
+| `lines` | `[first, last]`, counting from 1, both included |
+| `code` | those lines, as they were when the message was made |
+| `replace_with` | the code to put there instead, or `null` to ask nothing |
+| `note` | a line about those lines, or `null` |
+
+Answering means filling in `replace_with` (and `note`, if there's something to
+say). Then the message is a change:
+
+- If the file still has `code` where `lines` says, the change goes there.
+- If that code moved, Rift finds it by its text and changes it where it is now.
+- If that code changed under you, the change is **refused**, not put somewhere
+  wrong. The message has to be made again from the file as it is.
+- If that code is now in the file more than once, it is refused too, and asks
+  for a few more lines around it.
+
+An empty `replace_with` ("") takes those lines out.
+
+## `change`: a diff somebody made
+
+What `rift propose` writes, and what a tool hands Rift directly.
+
+```json
+{ "rift": 1, "kind": "change",
+  "from": "Kiro",
+  "root": "/Users/x/api",
+  "note": "fix the parser",
+  "base": "9f1c0ab…",
+  "diff": "--- a/src/parse.rs\n+++ b/src/parse.rs\n@@ -10,3 +10,3 @@\n-…\n+…\n" }
+```
+
+| Field | What it is |
+|---|---|
+| `from` | who the change is from, in words a person reads |
+| `root` | the folder it is against |
+| `note` | what it is for, or `null` |
+| `base` | the commit it was made against, or `null` |
+| `diff` | a unified diff, as git writes one; it may touch several files |
+
+`from` is the one thing a message carries that a bare diff can't, which is why
+`rift propose` asks for it.
+
+## Making and using them
+
+```sh
+rift check   --message m.json                  # is this a message, and what does it say?
+rift patch   --root DIR --message m.json       # what it would change, nothing changed yet
+rift apply   --root DIR --message m.json       # make the change (all of it or none)
+rift apply   --root DIR --patch undo.diff --reverse    # put it back
+rift propose --root DIR --patch d.diff --from Kiro --note "why"
+```
+
+`rift patch` answers with the change taken apart the same way `rift diff`
+takes one apart, so the panel can show it before anybody says yes, plus
+`lands`: whether git would accept it, and `why` when it wouldn't.
+
+`rift apply` is `git apply` underneath, so a run is all or nothing. It keeps
+the patch it applied under `$TMPDIR/rift-undo/` and names the file in `undo`:
+applied backwards (`--reverse`), that patch puts everything back exactly. They
+live in /tmp on purpose, so a restart is allowed to forget them.
+
+`--only PATH` leaves the other files of a patch out; `--check` changes nothing
+and only says whether it would land.
+
+## When Rift says no
+
+Every refusal carries a code (`bad_message`, `apply_failed`, `not_a_repo`,
+`no_such_file`, `bad_args`), a sentence and usually a line of help. In a
+terminal it is drawn the way rustc and nushell draw theirs, with the place in
+the message underlined; anywhere else it comes back as JSON:
+
+```json
+{ "rift": 1, "kind": "error", "code": "bad_message",
+  "message": "no \"kind\" in this message",
+  "help": "\"code\" (some lines of a file) or \"change\" (a diff)", "at": null }
+```
