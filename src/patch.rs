@@ -421,6 +421,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let e = picks(TWICE, &raw("a.txt@3")).unwrap_err();
         assert_eq!(e.code, Code::BadArgs);
         assert!(e.message.contains("has 2 changes"), "{}", e.message);
+        assert!(picks(TWICE, &raw("a.txt@0")).is_err(), "changes are counted from 1");
         let e = picks(TWICE, &raw("other.txt")).unwrap_err();
         assert!(e.message.contains("nothing for other.txt"), "{}", e.message);
         // A file whose name really ends in @2 is read as that file, not as a change.

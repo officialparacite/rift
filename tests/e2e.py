@@ -601,7 +601,7 @@ try:
         git(repo, "commit", "-qm", "b")
         review = {"rift": 1, "kind": "code", "places": [
             {"file": "b.txt", "lines": [1, 1], "code": "alpha", "replace_with": None, "note": "a name"},
-            {"file": "b.txt", "lines": [1, 1], "code": "gamma", "replace_with": None, "note": None},
+            {"file": "b.txt", "lines": [1, 1], "code": "gamma", "replace_with": None, "note": "found it"},
             {"file": "b.txt", "lines": [3, 3], "code": "delta", "replace_with": None, "note": "gone"},
             {"file": "b.txt", "lines": [1, 1], "code": "beta", "replace_with": None, "note": None},
             {"file": "nope.txt", "lines": [1, 1], "code": "x", "replace_with": None, "note": None}]}
@@ -610,7 +610,9 @@ try:
         states = [(p["state"], p["at"]) for p in out["places"]]
         assert states == [("here", [1, 1]), ("moved", [3, 3]), ("changed", None), ("twice", None), ("missing", None)], states
         assert out["notes"] == [{"file": "b.txt", "lines": [1, 1], "note": "a name", "state": "here"},
+                                {"file": "b.txt", "lines": [3, 3], "note": "found it", "state": "moved"},
                                 {"file": "b.txt", "lines": [3, 3], "note": "gone", "state": "changed"}], out["notes"]
+        # (A moved place's note is where its code is now: line 3, not the 1 it was sent with.)
         # apply has nothing to make of it, and says what an answer looks like.
         out = rift("apply", "--root", repo, "--message", msg(review, "review.json"), code=1)
         assert out["code"] == "bad_message" and "nothing to put in b.txt lines 1-1" in out["message"], out
@@ -787,6 +789,11 @@ try:
         assert "huge.bin" not in {p[0] for p in paths(one_root("--root", r, "--source", "seen"))}
         assert "huge.bin" in {p[0] for p in paths(one_root("--root", r))}, "since the last commit still lists it"
         os.remove(f"{r}/huge.bin")
+        # A file moved since you looked (its text mostly the same) is a rename.
+        os.rename(f"{r}/a.txt", f"{r}/a2.txt")
+        got = {p[0]: p[1] for p in paths(one_root("--root", r, "--source", "seen"))}
+        assert got.get("a2.txt") == "R" and "a.txt" not in got, got
+        os.rename(f"{r}/a2.txt", f"{r}/a.txt")
         # Forget it all: since you last looked is since the last commit again.
         rift("seen", "--root", r, "--clear")
         assert one_root("--root", r, "--source", "seen")["seen"] is None
