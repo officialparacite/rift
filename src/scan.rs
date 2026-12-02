@@ -85,10 +85,15 @@ impl Source {
 pub fn repo_at(dir: &Path) -> Result<Option<Repo>> {
     let top = git(dir, &["rev-parse", "--show-toplevel"])?;
     if !top.ok() {
-        let why = top.why();
-        if why.to_lowercase().contains("not a git repository") {
+        // "not a git repository", or on a folder of its own filesystem
+        // (Linux's /tmp is one) "not a git repository (or any parent up to
+        // mount point /tmp)" with "Stopping at filesystem boundary" under it:
+        // either way, no repository, which isn't an error.
+        let all = top.err.to_lowercase();
+        if all.contains("not a git repository") || all.contains("stopping at filesystem boundary") {
             return Ok(None);
         }
+        let why = top.why();
         return Err(Error::new(Code::GitFailed, format!("git rev-parse: {why}")).at(dir.display().to_string()));
     }
     let top = PathBuf::from(top.text().trim());
