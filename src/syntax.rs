@@ -42,6 +42,46 @@ impl Class {
 /// text it was given.
 pub type Span = (usize, usize, Class);
 
+/// Extensions the bundled grammars don't know, each read as the nearest one
+/// they do. TypeScript as JavaScript (what Herdr's own file preview does),
+/// a Vue or Svelte file as HTML, and so on: the colors are close enough to
+/// read, and a file with no grammar at all would have none.
+const LIKE: &[(&str, &str)] = &[
+    ("ts", "js"),
+    ("tsx", "js"),
+    ("mts", "js"),
+    ("cts", "js"),
+    ("jsx", "js"),
+    ("mjs", "js"),
+    ("cjs", "js"),
+    ("jsonc", "json"),
+    ("json5", "json"),
+    ("toml", "yaml"),
+    ("scss", "css"),
+    ("sass", "css"),
+    ("less", "css"),
+    ("vue", "html"),
+    ("svelte", "html"),
+    ("astro", "html"),
+    ("kt", "java"),
+    ("kts", "java"),
+    ("swift", "java"),
+    ("ex", "rb"),
+    ("exs", "rb"),
+    ("zig", "c"),
+    ("hpp", "cpp"),
+    ("hh", "cpp"),
+    ("mjsx", "js"),
+];
+
+/// The extension to look a path's grammar up by: its own, or the nearest one
+/// the bundled grammars know.
+fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
+    Some(LIKE.iter().find(|(from, _)| *from == ext).map(|(_, to)| (*to).to_string()).unwrap_or(ext))
+}
+
 fn syntaxes() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -49,11 +89,17 @@ fn syntaxes() -> &'static SyntaxSet {
 
 /// The language's name for a path ("Rust"), or None when nothing matches.
 pub fn language(path: &str) -> Option<String> {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    syntax_of(path).map(|s| s.name.clone())
+}
+
+/// The grammar for a path: by its whole name (Makefile, Dockerfile), else by
+/// its extension, else by the nearest extension the grammars know.
+fn syntax_of(path: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
     let ss = syntaxes();
-    let by_name = ss.find_syntax_by_extension(name);
-    let by_ext = name.rsplit_once('.').and_then(|(_, e)| ss.find_syntax_by_extension(e));
-    by_name.or(by_ext).map(|s| s.name.clone())
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ss.find_syntax_by_extension(name)
+        .or_else(|| name.rsplit_once('.').and_then(|(_, e)| ss.find_syntax_by_extension(e)))
+        .or_else(|| extension(path).and_then(|e| ss.find_syntax_by_extension(&e)))
 }
 
 /// Every line of `content`, each as the pieces that have a class. A line with
@@ -64,10 +110,7 @@ pub fn highlight(path: &str, content: &str, max_bytes: usize) -> Option<Vec<Vec<
         return None;
     }
     let ss = syntaxes();
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let syntax = ss
-        .find_syntax_by_extension(name)
-        .or_else(|| name.rsplit_once('.').and_then(|(_, e)| ss.find_syntax_by_extension(e)))?;
+    let syntax = syntax_of(path)?;
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut out = Vec::new();
@@ -200,6 +243,28 @@ mod tests {
         assert_eq!(language("a/b/app.js").as_deref(), Some("JavaScript"));
         assert_eq!(language("Makefile").as_deref(), Some("Makefile"));
         assert_eq!(language("notes.zzz"), None);
+    }
+
+    #[test]
+    fn a_language_with_no_grammar_reads_as_the_nearest_one() {
+        // The bundled grammars stop at JavaScript, and most of today's code
+        // is in languages that came after them.
+        for (path, want) in [
+            ("src/app.ts", "JavaScript"),
+            ("src/App.tsx", "JavaScript"),
+            ("a.svelte", "HTML"),
+            ("a.vue", "HTML"),
+            ("Cargo.toml", "YAML"),
+            ("a.scss", "CSS"),
+            ("Main.kt", "Java"),
+            ("a.swift", "Java"),
+            ("a.jsonc", "JSON"),
+        ] {
+            assert_eq!(language(path).as_deref(), Some(want), "{path}");
+        }
+        // And it really colours them, not just names them.
+        let got = classes("src/app.ts", "const x: number = 1;\n");
+        assert!(got[0].iter().any(|&(_, _, c)| c == "keyword"), "{:?}", got[0]);
     }
 
     #[test]
