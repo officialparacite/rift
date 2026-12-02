@@ -682,6 +682,9 @@ fn do_patch(f: &Flags) -> Result<Value> {
         }
         patch::of(&base, &m)?
     };
+    // Counted the way it will be applied, so what the panel shows is what
+    // lands.
+    let text = patch::recount(&text);
     // A remark is shown where its lines are now, when they can be found.
     let notes: Vec<Value> = places
         .iter()
@@ -766,6 +769,9 @@ fn do_apply(f: &Flags) -> Result<Value> {
         }
         text
     };
+    // Counted the way rift patch counted it, so --only's "file@2" means the
+    // change it showed as the second, and the undo kept is what went in.
+    let whole = patch::recount(&whole);
     let picks = patch::picks(&whole, &f.only)?;
     let text = if picks.is_empty() { whole.clone() } else { patch::only(&whole, &picks) };
     if text.trim().is_empty() {

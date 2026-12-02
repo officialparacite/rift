@@ -127,7 +127,7 @@ comes back as JSON, so the panel can show it without reading prose.
 ## Tests
 
 ```
-cargo test             the parsing, the words, the colours, the messages (no git, no files)
+cargo test             the parsing, the words, the colours, the messages, and patches made and applied in a temp folder
 python3 tests/e2e.py   the real binary on real repositories in a temp folder
 ```
 
@@ -136,8 +136,9 @@ check the answers against what git says: every kind of change, a repository
 with no commit, a detached head, names with spaces, quotes and accents, CRLF
 files, a file with no newline at the end, a 400-file change, staging and
 throwing away some lines or whole files (and undoing it), messages read and
-applied (and put back), code that moved or changed under you, and every way it
-can refuse.
+applied (and put back), several places in one message, a plain diff of two
+files and one whose counts were written by hand, code that moved or changed
+under you, and every way it can refuse.
 
 ## Before this
 

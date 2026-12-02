@@ -51,7 +51,14 @@ say). Then the message is a change:
 - If that code is now in the file more than once, it is refused too, and asks
   for a few more lines around it.
 
-An empty `replace_with` ("") takes those lines out.
+An empty `replace_with` ("") takes those lines out. The code is written the
+way the file writes its lines: with `\r\n` in a file that has them, and with
+no newline after the file's last line when it had none.
+
+Several places can be answered in one message, in one file or in many; they
+are one change, all of it or none. Two answered places that share a line are
+refused (there is no telling which answer wins): send those lines as one
+place.
 
 A place with `replace_with` still `null` changes nothing: it points at those
 lines, and its `note` (if any) says something about them. That is how an

@@ -9,26 +9,154 @@ use crate::proto::{Message, Place};
 use crate::run::{git_write, Out};
 use std::path::{Path, PathBuf};
 
-/// A message turned into the patch it would apply. A `code` message with
-/// `replace_with` says "put this in place of those lines"; a `change`
-/// message carries its diff already. Nothing is written: `files_in` says
-/// which files the patch names.
+/// A message turned into the patch it would apply. A place with
+/// `replace_with` says "put this in place of those lines"; a message with a
+/// diff carries its patch already. Nothing is written: `files_in` says which
+/// files the patch names.
+///
+/// Each file is written once, with all of its places in it top to bottom, as
+/// git writes a file with several changes: a later change's new line numbers
+/// count the lines the ones above it added or took out, so git apply finds
+/// every one exactly where it is. Two places that share a line are refused:
+/// there is no telling which answer wins.
 pub fn of(root: &Path, message: &Message) -> Result<String> {
     match message {
         Message::Change { diff, .. } => {
             Ok(if diff.ends_with('\n') { diff.clone() } else { format!("{diff}\n") })
         }
         Message::Code { places } => {
-            let mut text = String::new();
+            // The files in the order the message first names them.
+            let mut files: Vec<(&str, Vec<Swap>)> = Vec::new();
             for place in places {
                 // A place with no answer points at some lines (and may say
                 // something about them in its note): it changes nothing.
                 let Some(new) = place.replace_with.as_deref() else { continue };
-                text.push_str(&one(root, place, new)?);
+                let swap = swap(root, place, new)?;
+                match files.iter_mut().find(|(file, _)| *file == place.file) {
+                    Some((_, list)) => list.push(swap),
+                    None => files.push((&place.file, vec![swap])),
+                }
+            }
+            let mut text = String::new();
+            for (file, mut swaps) in files {
+                swaps.sort_by_key(|s| s.first);
+                if let Some(w) = swaps.windows(2).find(|w| w[1].first <= w[0].last) {
+                    return Err(Error::new(
+                        Code::BadMessage,
+                        format!(
+                            "two places in {file} share lines: {}-{} and {}-{}",
+                            w[0].first, w[0].last, w[1].first, w[1].last
+                        ),
+                    )
+                    .help("send those lines as one place, with one answer"));
+                }
+                text.push_str(&section(file, &swaps));
             }
             Ok(text)
         }
     }
+}
+
+/// One place's lines as the file has them now (each with its own line
+/// ending, the last one maybe with none), and the lines to put there.
+#[derive(Debug)]
+struct Swap {
+    first: usize,
+    last: usize,
+    old: Vec<String>,
+    new: Vec<String>,
+}
+
+/// One file's part of a patch: its header, then a change for each place.
+/// A line keeps the ending the file has ("\r\n" in a file written that way),
+/// and a file whose last line has no newline keeps it that way, which git
+/// marks with its "\ No newline at end of file" note.
+fn section(file: &str, swaps: &[Swap]) -> String {
+    let (a, b) = (quoted("a/", file), quoted("b/", file));
+    let mut out = format!("diff --git {a} {b}\n--- {a}\n+++ {b}\n");
+    let mut shift: isize = 0;
+    for s in swaps {
+        let at = s.first as isize + shift;
+        out.push_str(&format!("@@ -{},{} +{},{} @@\n", s.first, s.old.len(), at, s.new.len()));
+        for (sign, lines) in [('-', &s.old), ('+', &s.new)] {
+            for line in lines {
+                out.push(sign);
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        }
+        shift += s.new.len() as isize - s.old.len() as isize;
+    }
+    out
+}
+
+/// A path as git writes it in a patch: `a/src/x.rs`, or in quotes with C
+/// escapes when it has a character a patch line can't carry as it is (a
+/// tab, a newline, a quote, a backslash), which git apply reads back.
+fn quoted(side: &str, path: &str) -> String {
+    if !path.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+        return format!("{side}{path}");
+    }
+    let mut out = format!("\"{side}");
+    for c in path.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let mut buf = [0u8; 4];
+                for byte in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("\\{byte:03o}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A name git wrote in quotes, read back: what was inside the quotes, and
+/// the text after them. None when TEXT doesn't start with a quoted name.
+fn unquote(text: &str) -> Option<(String, &str)> {
+    let rest = text.strip_prefix('"')?;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((String::from_utf8_lossy(&bytes).into_owned(), &rest[i + 1..])),
+            '\\' => {
+                let (_, e) = chars.next()?;
+                let byte = match e {
+                    'a' => 7,
+                    'b' => 8,
+                    't' => b'\t',
+                    'n' => b'\n',
+                    'v' => 11,
+                    'f' => 12,
+                    'r' => b'\r',
+                    '"' => b'"',
+                    '\\' => b'\\',
+                    '0'..='3' => {
+                        let (_, d2) = chars.next()?;
+                        let (_, d3) = chars.next()?;
+                        u8::from_str_radix(&format!("{e}{d2}{d3}"), 8).ok()?
+                    }
+                    _ => return None,
+                };
+                bytes.push(byte);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    None
 }
 
 /// The refusal for a message that changes nothing, said about its first
@@ -89,9 +217,14 @@ pub fn read_place(root: &Path, file: &str) -> Result<String> {
         .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {file}: {e}")).at(root.display().to_string()))
 }
 
-fn one(root: &Path, place: &Place, new: &str) -> Result<String> {
+/// Where a place's lines are in its file now, as the file has them, and the
+/// code to put there, written the way the file writes its lines.
+fn swap(root: &Path, place: &Place, new: &str) -> Result<Swap> {
     let text = read_place(root, &place.file)?;
     let lines: Vec<&str> = split(&text);
+    // The same lines with their endings, for the patch: git only takes away
+    // a line that is exactly what the file has.
+    let raw: Vec<&str> = text.split_inclusive('\n').collect();
     if place.first as usize > lines.len() {
         return Err(Error::new(
             Code::BadMessage,
@@ -115,36 +248,45 @@ fn one(root: &Path, place: &Place, new: &str) -> Result<String> {
             .at(root.display().to_string()))
         }
     };
-    let old: Vec<&str> = lines[first - 1..last].to_vec();
+    let old: Vec<String> = raw[first - 1..last].iter().map(|l| l.to_string()).collect();
     // The code a message carries may be written with or without a last
-    // newline, and an empty replacement deletes the lines.
+    // newline, and an empty replacement deletes the lines. Its lines end the
+    // way the lines it replaces do ("\r\n" in a file written that way); the
+    // file's last line, when it has no newline, still has none after.
+    let crlf = raw[first - 1..last]
+        .iter()
+        .chain(raw.iter())
+        .find(|l| l.ends_with('\n'))
+        .map(|l| l.ends_with("\r\n"))
+        .unwrap_or(false);
+    let open_end = last == raw.len() && !text.ends_with('\n');
     let added: Vec<&str> = if new.is_empty() { Vec::new() } else { split(new) };
-    let mut out = format!("--- a/{0}\n+++ b/{0}\n", place.file);
-    out.push_str(&format!("@@ -{},{} +{},{} @@\n", first, old.len(), first, added.len()));
-    for line in &old {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &added {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    Ok(out)
+    let count = added.len();
+    let new: Vec<String> = added
+        .iter()
+        .enumerate()
+        .map(|(i, line)| match (i + 1 == count && open_end, crlf) {
+            (true, _) => line.to_string(),
+            (false, true) => format!("{line}\r\n"),
+            (false, false) => format!("{line}\n"),
+        })
+        .collect();
+    Ok(Swap { first, last, old, new })
 }
 
-/// Lines without the trailing empty piece a last newline leaves.
+/// Lines without the trailing empty piece a last newline leaves: "a\nb\n"
+/// and "a\nb" are both two lines, "\n" is one empty line and "" is none.
 pub fn split(text: &str) -> Vec<&str> {
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    if body.is_empty() {
+    if text.is_empty() {
         return Vec::new();
     }
+    let body = text.strip_suffix('\n').unwrap_or(text);
     body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
 }
 
 /// The path a `--- a/x` or `+++ b/x` line names, or None when it is
-/// /dev/null (a file added or deleted has one of those).
+/// /dev/null (a file added or deleted has one of those). A name git quoted
+/// (it has a tab, a quote or a backslash in it) is read back from its quotes.
 fn side_path(line: &str) -> Option<String> {
     let (rest, pre) = if let Some(r) = line.strip_prefix("--- ") {
         (r, "a/")
@@ -153,8 +295,11 @@ fn side_path(line: &str) -> Option<String> {
     } else {
         return None;
     };
-    let path = rest.split('\t').next().unwrap_or("").trim();
-    let path = path.strip_prefix(pre).unwrap_or(path);
+    let path = match unquote(rest) {
+        Some((name, _)) => name,
+        None => rest.split('\t').next().unwrap_or("").trim().to_string(),
+    };
+    let path = path.strip_prefix(pre).unwrap_or(&path);
     if path.is_empty() || path == "/dev/null" {
         None
     } else {
@@ -162,11 +307,46 @@ fn side_path(line: &str) -> Option<String> {
     }
 }
 
+/// The name a `diff --git a/x b/y` line gives its file: y, the name it ends
+/// up with. git quotes a name with a tab, a quote or a backslash in it, but
+/// not one with a space, so `a/x y b/x y` is read by its two halves naming
+/// the same file, and a rename by its last ` b/`.
+fn git_name(rest: &str) -> String {
+    let rest = rest.trim_end_matches(['\n', '\r']);
+    let strip = |name: &str| name.strip_prefix("b/").unwrap_or(name).to_string();
+    if let Some((_, after)) = unquote(rest) {
+        let second = after.trim_start();
+        return match unquote(second) {
+            Some((name, _)) => strip(&name),
+            None => strip(second),
+        };
+    }
+    if let Some(at) = rest.find(" \"") {
+        if let Some((name, tail)) = unquote(&rest[at + 1..]) {
+            if tail.trim().is_empty() {
+                return strip(&name);
+            }
+        }
+    }
+    let half = rest.len() / 2;
+    if rest.len() % 2 == 1 && rest.is_char_boundary(half) && rest[half..].starts_with(' ') {
+        if let (Some(x), Some(y)) = (rest[..half].strip_prefix("a/"), rest[half + 1..].strip_prefix("b/")) {
+            if x == y {
+                return y.to_string();
+            }
+        }
+    }
+    match rest.rfind(" b/") {
+        Some(at) => rest[at + 3..].to_string(),
+        None => strip(rest.rsplit(' ').next().unwrap_or("")),
+    }
+}
+
 /// The paths a unified diff names: one per file, the name it ends up with
 /// (so a rename is the new name, a deletion the old one).
 pub fn files_in(patch: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    walk(patch, |file, _, _| {
+    walk(patch, |file, _, _, _| {
         if !file.is_empty() && !out.iter().any(|f| f == file) {
             out.push(file.to_string());
         }
@@ -235,30 +415,45 @@ pub fn picks(patch: &str, raw: &[String]) -> Result<Picks> {
 /// How many changes each file of a patch has.
 fn hunk_counts(patch: &str) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
-    walk(patch, |file, nth, _| {
-        if nth == 0 {
-            if !out.iter().any(|(f, _)| f == file) {
-                out.push((file.to_string(), 0));
-            }
-        } else if let Some(row) = out.iter_mut().find(|(f, _)| f == file) {
-            row.1 = row.1.max(nth);
-        }
+    walk(patch, |file, nth, _, _| match out.iter_mut().find(|(f, _)| f == file) {
+        Some(row) => row.1 = row.1.max(nth),
+        None => out.push((file.to_string(), nth)),
     });
     out
 }
 
+/// What a line of a patch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The first line of a file's part: its `diff --git`, or the `--- ` of
+    /// a plain diff's header.
+    Start,
+    /// The rest of a file's header (`index`, `+++ `, `new file mode`, a
+    /// binary file's data), or text before the first file.
+    Head,
+    /// A change's `@@` line.
+    Hunk,
+    /// A line of a change, or text after the last one, up to the next file.
+    Body,
+}
+
 /// Walks a patch line by line, saying for each line which file's part it is
-/// in and which change inside that file (0 = the file's own header lines).
-/// Headers are found by their shape, so a removed line that reads like one
-/// (a diff of a diff) isn't mistaken for a file of its own: `--- ` only
-/// starts a file when `+++ ` follows it and a hunk's `@@` follows that. A
-/// removed `-- x` and an added `++ y` that end a hunk read exactly like that,
-/// so when the hunk's own counts end on those two lines they stay its lines.
-fn walk(patch: &str, mut each: impl FnMut(&str, usize, &str)) {
+/// in, which change of that file (counting from 1 across the whole patch, so
+/// a file that comes twice goes on counting; 0 before its first) and what
+/// the line is. Headers are found by their shape, so a removed line that
+/// reads like one (a diff of a diff) isn't mistaken for a file of its own:
+/// `--- ` only starts a file when `+++ ` follows it and a hunk's `@@`
+/// follows that. A removed `-- x` and an added `++ y` that end a hunk read
+/// exactly like that, so when the hunk's own counts end on those two lines
+/// they stay its lines.
+fn walk<'a>(patch: &'a str, mut each: impl FnMut(&str, usize, Role, &'a str)) {
     let lines: Vec<&str> = patch.split_inclusive('\n').collect();
     let bare = |i: usize| lines.get(i).map(|l| l.trim_end_matches(['\n', '\r'])).unwrap_or("");
     let mut file = String::new();
     let mut nth = 0usize;
+    // In a file's header (before its first @@), and whether that header
+    // started with a "diff --git" line, whose own --- and +++ follow it.
+    let (mut in_head, mut after_git) = (true, false);
     // What the hunk being read still has to come, by its @@ counts.
     let (mut left_old, mut left_new) = (0u32, 0u32);
     for (i, line) in lines.iter().enumerate() {
@@ -267,53 +462,209 @@ fn walk(patch: &str, mut each: impl FnMut(&str, usize, &str)) {
             && bare(i + 1).starts_with("+++ ")
             && bare(i + 2).starts_with("@@")
             && !(left_old == 1 && left_new == 1);
-        if let Some(rest) = this.strip_prefix("diff --git ") {
-            // "diff --git a/x b/y": the second path is the one it becomes.
-            let last = rest.split(' ').next_back().unwrap_or("");
-            file = last.strip_prefix("b/").unwrap_or(last).to_string();
-            nth = 0;
+        let role = if let Some(rest) = this.strip_prefix("diff --git ") {
+            // The same file again goes on counting its changes.
+            let name = git_name(rest);
+            if name != file {
+                file = name;
+                nth = 0;
+            }
+            (in_head, after_git) = (true, true);
             (left_old, left_new) = (0, 0);
+            Role::Start
         } else if header {
             // The name it ends up with, else the one it had (a deletion).
-            if let Some(first) = side_path(bare(i + 1)).or_else(|| side_path(this)) {
-                // The same file as the "diff --git" line above, if there was one.
-                if first != file {
-                    file = first;
+            let name = side_path(bare(i + 1)).or_else(|| side_path(this));
+            // Under its "diff --git" line, this is the same file's header.
+            let same = after_git && in_head && name.as_deref().is_none_or(|n| n == file);
+            if let Some(name) = name {
+                if name != file {
+                    file = name;
                     nth = 0;
                 }
             }
+            (in_head, after_git) = (true, false);
             (left_old, left_new) = (0, 0);
+            if same { Role::Head } else { Role::Start }
         } else if this.starts_with("@@ ") {
             nth += 1;
+            (in_head, after_git) = (false, false);
             (left_old, left_new) = crate::diff::head(this).map(|h| (h.old_lines, h.new_lines)).unwrap_or((0, 0));
-        } else if nth > 0 && !(this.starts_with("+++ ") && bare(i.wrapping_sub(1)).starts_with("--- ") && left_old == 0 && left_new == 0) {
+            Role::Hunk
+        } else if in_head {
+            Role::Head
+        } else {
             match this.chars().next() {
                 Some('-') => left_old = left_old.saturating_sub(1),
                 Some('+') => left_new = left_new.saturating_sub(1),
-                Some(' ') => {
+                // An empty line is an empty line of context, as git reads it.
+                Some(' ') | None => {
                     left_old = left_old.saturating_sub(1);
                     left_new = left_new.saturating_sub(1);
                 }
                 _ => {}
             }
-        }
-        each(&file, nth, line);
+            Role::Body
+        };
+        each(&file, nth, role, line);
     }
 }
 
 /// Only the parts of a patch that `keep` names, so a change can be applied
 /// file by file or change by change. git apply takes a patch whole, which is
 /// what makes it all or nothing; this is how "leave that one out" is done
-/// before it runs.
+/// before it runs. A file's header comes with the first of its changes that
+/// is kept (a header with nothing under it isn't a patch), and a file kept
+/// whole keeps its header even when it has no changes at all (a rename, a
+/// binary file, a new mode).
 pub fn only(patch: &str, keep: &Picks) -> String {
     let mut out = String::new();
-    walk(patch, |file, nth, line| {
-        let take = if nth == 0 { keep.any(file) } else { keep.wants(file, nth) };
-        if take {
-            out.push_str(line);
+    let mut head = String::new();
+    let mut head_file = String::new();
+    // Whether this header went out already, whether it had changes under
+    // it, and whether the change being read is kept.
+    let (mut shown, mut hunks, mut taking) = (false, false, false);
+    let done = |out: &mut String, head: &mut String, file: &str, shown: bool, hunks: bool| {
+        if !shown && !hunks && keep.any(file) {
+            out.push_str(head);
+        }
+        head.clear();
+    };
+    walk(patch, |file, nth, role, line| match role {
+        Role::Start => {
+            done(&mut out, &mut head, &head_file, shown, hunks);
+            head_file = file.to_string();
+            head.push_str(line);
+            (shown, hunks, taking) = (false, false, false);
+        }
+        Role::Head => {
+            head_file = file.to_string();
+            head.push_str(line);
+        }
+        Role::Hunk => {
+            hunks = true;
+            taking = keep.wants(file, nth);
+            if taking {
+                if !shown {
+                    out.push_str(&head);
+                    shown = true;
+                }
+                out.push_str(line);
+            }
+        }
+        Role::Body => {
+            if taking {
+                out.push_str(line);
+            }
         }
     });
+    done(&mut out, &mut head, &head_file, shown, hunks);
     out
+}
+
+/// A patch with each change's @@ counts made to match the lines under it,
+/// as Rift reads them (`walk`: a change runs to the next @@, the next file's
+/// header or a `diff --git` line), so git applies what Rift showed. git's
+/// own `--recount` runs a change on into the next file when no `diff --git`
+/// line comes between them (a plain diff of two files). A patch git wrote
+/// comes back as it was: counts that already match, with nothing after them
+/// but blank lines, git's "\ No newline" note or text that isn't a diff line
+/// (a mail's signature), are left alone. An empty line counted as context is
+/// written as one (a space and nothing), which is how git reads it anyway.
+pub fn recount(patch: &str) -> String {
+    let mut rows: Vec<(Role, &str)> = Vec::new();
+    walk(patch, |_, _, role, line| rows.push((role, line)));
+    let mut out = String::with_capacity(patch.len() + 16);
+    let mut i = 0;
+    while i < rows.len() {
+        let (role, line) = rows[i];
+        i += 1;
+        if role != Role::Hunk {
+            out.push_str(line);
+            continue;
+        }
+        let end = (i..rows.len()).find(|&j| rows[j].0 != Role::Body).unwrap_or(rows.len());
+        let body: Vec<&str> = rows[i..end].iter().map(|r| r.1).collect();
+        let (head, counted) = counts_for(line, &body);
+        out.push_str(&head);
+        for (k, l) in body.iter().enumerate() {
+            if k < counted && l.trim_end_matches(['\n', '\r']).is_empty() {
+                out.push(' ');
+            }
+            out.push_str(l);
+        }
+        i = end;
+    }
+    out
+}
+
+/// The @@ line a change should have for BODY (its lines, and whatever
+/// follows them up to the next change), and how many of BODY's lines it
+/// counts.
+fn counts_for(head: &str, body: &[&str]) -> (String, usize) {
+    let bare = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
+    let Some(h) = crate::diff::head(&bare(head)) else { return (head.to_string(), 0) };
+    let (want_old, want_new) = (h.old_lines, h.new_lines);
+    // Read by its own counts first.
+    let (mut old, mut new, mut k) = (0u32, 0u32, 0usize);
+    let mut fits = true;
+    while k < body.len() && (old < want_old || new < want_new) {
+        match bare(body[k]).chars().next() {
+            Some(' ') | None => (old, new) = (old + 1, new + 1),
+            Some('-') => old += 1,
+            Some('+') => new += 1,
+            Some('\\') => {}
+            _ => fits = false,
+        }
+        if !fits || old > want_old || new > want_new {
+            fits = false;
+            break;
+        }
+        k += 1;
+    }
+    if fits && old == want_old && new == want_new {
+        let more = body[k..].iter().map(|l| bare(l)).any(|l| {
+            l.starts_with('+') || l.starts_with(' ') || (l.starts_with('-') && l != "-- " && l != "--")
+        });
+        if !more {
+            return (head.to_string(), k);
+        }
+    }
+    // Then by its lines, as git's --recount does: up to the first line that
+    // isn't a line of a change, leaving out blank lines just before it.
+    let mut lines = body.iter().take_while(|l| matches!(bare(l).chars().next(), Some(' ' | '-' | '+' | '\\') | None)).count();
+    while lines > 0 && bare(body[lines - 1]).is_empty() {
+        lines -= 1;
+    }
+    let (old, new) = body[..lines].iter().fold((0u32, 0u32), |(o, n), l| match bare(l).chars().next() {
+        Some(' ') | None => (o + 1, n + 1),
+        Some('-') => (o + 1, n),
+        Some('+') => (o, n + 1),
+        _ => (o, n),
+    });
+    if old == 0 && new == 0 {
+        return (head.to_string(), 0);
+    }
+    (with_counts(head, old, new), lines)
+}
+
+/// "@@ -12,3 +12,4 @@ fn x" with other counts: the starts and what follows
+/// the second @@ stay as they were.
+fn with_counts(head: &str, old: u32, new: u32) -> String {
+    let line = head.trim_end_matches(['\n', '\r']);
+    let ending = &head[line.len()..];
+    let parsed = line.strip_prefix("@@ ").and_then(|rest| {
+        let (ranges, tail) = rest.split_once(" @@")?;
+        let mut parts = ranges.split_whitespace();
+        let a = parts.next()?.strip_prefix('-')?;
+        let c = parts.next()?.strip_prefix('+')?;
+        let start = |s: &str| s.split(',').next().unwrap_or(s).to_string();
+        Some(format!("@@ -{},{old} +{},{new} @@{tail}", start(a), start(c)))
+    });
+    match parsed {
+        Some(text) => format!("{text}{ending}"),
+        None => head.to_string(),
+    }
 }
 
 /// Where Rift keeps the patches it applied, so `u` can put them back. In
@@ -372,7 +723,10 @@ pub fn private_dir(dir: &Path) -> Result<()> {
 /// `reverse` undoes one; `check` only asks whether it would land. git itself
 /// refuses a path that leads out of DIR.
 pub fn apply(dir: &Path, patch: &str, reverse: bool, check: bool) -> Result<Out> {
-    let file = write_temp(patch)?;
+    // Counted by Rift, not by git's --recount: a patch whose @@ counts are
+    // off (an agent wrote them by hand) still lands, since the lines
+    // themselves say what they are, and a plain diff of two files stays two.
+    let file = write_temp(&recount(patch))?;
     let mut args: Vec<String> = vec!["apply".into()];
     if check {
         args.push("--check".into());
@@ -380,9 +734,6 @@ pub fn apply(dir: &Path, patch: &str, reverse: bool, check: bool) -> Result<Out>
     if reverse {
         args.push("--reverse".into());
     }
-    // --recount: a patch whose @@ counts are off (an agent wrote them by
-    // hand) still lands, since the lines themselves say what they are.
-    args.push("--recount".into());
     args.push("--unidiff-zero".into());
     args.push(file.display().to_string());
     let out = git_write(dir, &args)?;
@@ -548,8 +899,8 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let place = Place { file: "a.txt".into(), first: 2, last: 2, code: "two".into(),
             replace_with: Some("TWO\nand a half".into()), note: None };
         let p = of(&dir, &Message::Code { places: vec![place] }).unwrap();
-        
-        assert_eq!(p, "--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n-two\n+TWO\n+and a half\n", "{}", p);
+
+        assert_eq!(p, "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n-two\n+TWO\n+and a half\n", "{}", p);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -560,7 +911,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let place = Place { file: "a.txt".into(), first: 1, last: 2, code: "one\ntwo".into(),
             replace_with: Some(String::new()), note: None };
         let p = of(&dir, &Message::Code { places: vec![place] }).unwrap();
-        assert_eq!(p, "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,0 @@\n-one\n-two\n", "{}", p);
+        assert_eq!(p, "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,0 @@\n-one\n-two\n", "{}", p);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -675,5 +1026,233 @@ mod moved {
         let p = of(&dir, &place(2, 2, "", "TWO")).unwrap();
         assert!(p.contains("@@ -2,1 +2,1 @@\n-two\n+TWO\n"), "{}", p);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod many {
+    use super::*;
+    use crate::proto::{Message, Place};
+
+    fn dir_with(files: &[(&str, &str)]) -> PathBuf {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        let dir = Path::new(&base).join(format!("rift-many-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        dir
+    }
+    fn at(file: &str, first: u32, last: u32, code: &str, new: &str) -> Place {
+        Place { file: file.into(), first, last, code: code.into(), replace_with: Some(new.into()), note: None }
+    }
+    fn thirty() -> String {
+        (1..=30).map(|i| format!("line {i}\n")).collect()
+    }
+    /// The message made into a patch and applied in DIR (git apply works in
+    /// a folder that isn't a repository), then FILE as it is after.
+    fn applied(dir: &Path, places: Vec<Place>, file: &str) -> String {
+        let p = of(dir, &Message::Code { places }).unwrap();
+        apply(dir, &p, false, false).unwrap_or_else(|e| panic!("{}: {p}", e.message));
+        std::fs::read_to_string(dir.join(file)).unwrap()
+    }
+
+    #[test]
+    fn two_places_in_one_file_are_one_part_counted_top_to_bottom() {
+        let dir = dir_with(&[("f.txt", &thirty())]);
+        // Named bottom first: the patch has them top to bottom, and the
+        // second one's new lines count the line the first one added.
+        let places = vec![at("f.txt", 29, 29, "line 29", "Y"), at("f.txt", 2, 2, "line 2", "X\nX and a half")];
+        let p = of(&dir, &Message::Code { places: places.clone() }).unwrap();
+        assert_eq!(
+            p,
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n\
+             @@ -2,1 +2,2 @@\n-line 2\n+X\n+X and a half\n@@ -29,1 +30,1 @@\n-line 29\n+Y\n"
+        );
+        assert_eq!(files_in(&p), vec!["f.txt".to_string()]);
+        let now = applied(&dir, places, "f.txt");
+        let lines: Vec<&str> = now.lines().collect();
+        assert_eq!((lines.len(), lines[1], lines[2], lines[29]), (31, "X", "X and a half", "Y"), "{now}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn places_side_by_side_and_one_that_takes_lines_out() {
+        let dir = dir_with(&[("f.txt", &thirty())]);
+        let places = vec![
+            at("f.txt", 3, 3, "line 3", "C"),
+            at("f.txt", 4, 5, "line 4\nline 5", ""),
+            at("f.txt", 6, 6, "line 6", "F\nF2\nF3"),
+        ];
+        let now = applied(&dir, places, "f.txt");
+        let want: String = (1..=30)
+            .flat_map(|i| match i {
+                3 => vec!["C".to_string()],
+                4 | 5 => vec![],
+                6 => vec!["F".into(), "F2".into(), "F3".into()],
+                i => vec![format!("line {i}")],
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(now, want);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn places_in_two_files_are_two_parts_in_the_order_they_came() {
+        let dir = dir_with(&[("b.txt", "one\ntwo\n"), ("a.txt", "uno\ndos\n")]);
+        let places = vec![at("b.txt", 2, 2, "two", "TWO"), at("a.txt", 1, 1, "uno", "UNO"), at("b.txt", 1, 1, "one", "ONE")];
+        let p = of(&dir, &Message::Code { places: places.clone() }).unwrap();
+        assert_eq!(files_in(&p), vec!["b.txt".to_string(), "a.txt".to_string()]);
+        assert_eq!(p.matches("diff --git").count(), 2, "{p}");
+        assert_eq!(applied(&dir, places, "b.txt"), "ONE\nTWO\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "UNO\ndos\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn places_that_share_a_line_are_refused() {
+        let dir = dir_with(&[("f.txt", &thirty())]);
+        let two = vec![at("f.txt", 2, 4, "line 2\nline 3\nline 4", "A"), at("f.txt", 4, 5, "line 4\nline 5", "B")];
+        let e = of(&dir, &Message::Code { places: two }).unwrap_err();
+        assert_eq!(e.code, Code::BadMessage);
+        assert_eq!(e.message, "two places in f.txt share lines: 2-4 and 4-5");
+        assert!(e.help.unwrap().contains("as one place"));
+        // The same lines twice, too.
+        let same = vec![at("f.txt", 7, 7, "line 7", "A"), at("f.txt", 7, 7, "line 7", "B")];
+        assert!(of(&dir, &Message::Code { places: same }).is_err());
+        // A place with no answer only points: it shares nothing.
+        let mut pointing = at("f.txt", 7, 7, "line 7", "");
+        pointing.replace_with = None;
+        let fine = vec![at("f.txt", 7, 7, "line 7", "A"), pointing];
+        assert!(of(&dir, &Message::Code { places: fine }).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_without_a_last_newline_keeps_it_that_way() {
+        let dir = dir_with(&[("f.txt", "one\ntwo\nthree")]);
+        let p = of(&dir, &Message::Code { places: vec![at("f.txt", 3, 3, "three", "THREE\nFOUR")] }).unwrap();
+        assert!(p.ends_with("-three\n\\ No newline at end of file\n+THREE\n+FOUR\n\\ No newline at end of file\n"), "{p}");
+        assert_eq!(applied(&dir, vec![at("f.txt", 3, 3, "three", "THREE\nFOUR")], "f.txt"), "one\ntwo\nTHREE\nFOUR");
+        // A line above the last one: the end stays as it was.
+        assert_eq!(applied(&dir, vec![at("f.txt", 1, 1, "one", "ONE")], "f.txt"), "ONE\ntwo\nTHREE\nFOUR");
+        // The last line taken out: the one before it is the last now.
+        assert_eq!(applied(&dir, vec![at("f.txt", 4, 4, "FOUR", "")], "f.txt"), "ONE\ntwo\nTHREE\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_written_with_crlf_keeps_its_line_endings() {
+        let dir = dir_with(&[("w.txt", "one\r\ntwo\r\nthree\r\n")]);
+        let now = applied(&dir, vec![at("w.txt", 2, 2, "two", "TWO\nand a half")], "w.txt");
+        assert_eq!(now, "one\r\nTWO\r\nand a half\r\nthree\r\n");
+        // Code pasted with its own \r\n is written the file's way too.
+        let now = applied(&dir, vec![at("w.txt", 1, 1, "one", "ONE\r\n")], "w.txt");
+        assert_eq!(now, "ONE\r\nTWO\r\nand a half\r\nthree\r\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_odd_name_is_quoted_and_read_back() {
+        for name in ["x y.txt", "tab\there.txt", "quote\"d.txt", "back\\slash.txt", "na\u{ef}ve.txt", "bell\u{7}.txt"] {
+            let dir = dir_with(&[(name, "one\ntwo\n")]);
+            let p = of(&dir, &Message::Code { places: vec![at(name, 2, 2, "two", "TWO")] }).unwrap();
+            assert_eq!(files_in(&p), vec![name.to_string()], "{p}");
+            assert_eq!(applied(&dir, vec![at(name, 2, 2, "two", "TWO")], name), "one\nTWO\n", "{name}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        assert_eq!(quoted("a/", "plain/x.rs"), "a/plain/x.rs");
+        assert_eq!(quoted("b/", "t\tq\"b\\"), "\"b/t\\tq\\\"b\\\\\"");
+        assert_eq!(quoted("a/", "\u{1}"), "\"a/\\001\"");
+        assert_eq!(unquote("\"a/\\303\\257\\t\" rest"), Some(("a/\u{ef}\t".to_string(), " rest")));
+        assert_eq!(unquote("plain"), None);
+        assert_eq!(unquote("\"never closed"), None);
+    }
+
+    #[test]
+    fn a_diff_git_line_names_its_file_with_spaces_renames_and_quotes() {
+        assert_eq!(git_name("a/x.rs b/x.rs"), "x.rs");
+        assert_eq!(git_name("a/my file.rs b/my file.rs"), "my file.rs");
+        assert_eq!(git_name("a/old b/new"), "new");
+        assert_eq!(git_name("a/old name b/new name"), "new name");
+        assert_eq!(git_name("\"a/t\\tb\" \"b/t\\tb\""), "t\tb");
+        assert_eq!(git_name("a/x \"b/q\\\"\""), "q\"");
+        // A binary file with a space in its name has no --- or +++ to say it.
+        let bin = "diff --git a/my img.png b/my img.png\nindex 1..2 100644\nBinary files a/my img.png and b/my img.png differ\n";
+        assert_eq!(files_in(bin), vec!["my img.png".to_string()]);
+        assert_eq!(only(bin, &picks(bin, &["my img.png".to_string()]).unwrap()), bin, "kept whole, header and all");
+    }
+
+    #[test]
+    fn a_file_that_comes_twice_goes_on_counting_its_changes() {
+        let twice = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n\
+                     diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9 +9 @@\n-i\n+I\n";
+        assert_eq!(hunk_counts(twice), vec![("f".to_string(), 2)]);
+        let pick = |raw: &str| only(twice, &picks(twice, &[raw.to_string()]).unwrap());
+        assert_eq!(pick("f@1"), "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n", "no header left hanging");
+        assert_eq!(pick("f@2"), "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9 +9 @@\n-i\n+I\n", "its own header");
+        assert_eq!(pick("f"), twice);
+        // Text before the first file (a mail's head) is never kept on its own.
+        let mail = format!("From x\nSubject: y\n\n{twice}");
+        assert_eq!(only(&mail, &picks(&mail, &["f@2".to_string()]).unwrap()), pick("f@2"));
+    }
+
+    #[test]
+    fn recount_leaves_a_patch_git_wrote_as_it_was() {
+        let git = "From 1 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n a | 2 +-\n\n\
+                   diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\
+                   \\ No newline at end of file\n-- \n2.39.0\n\n";
+        assert_eq!(recount(git), git);
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n\n";
+        assert_eq!(recount(plain), plain, "a blank line at the end is nobody's line");
+        let deep = "--- a/notes.diff\n+++ b/notes.diff\n@@ -1,2 +1,2 @@\n--- a/x\n-++ b/x\n+--- a/y\n+++++ b/y\n";
+        assert_eq!(recount(deep), deep);
+    }
+
+    #[test]
+    fn recount_fixes_counts_written_by_hand_file_by_file() {
+        // Too few, then too many, in a plain diff of two files: git's own
+        // --recount would run the first change on into the second file.
+        let hand = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n-b\n+c\n--- a/y\n+++ b/y\n@@ -4,9 +4,9 @@\n k\n-l\n+L\n";
+        let fixed = recount(hand);
+        assert_eq!(fixed, "--- a/x\n+++ b/x\n@@ -1,2 +1,1 @@\n-a\n-b\n+c\n--- a/y\n+++ b/y\n@@ -4,2 +4,2 @@\n k\n-l\n+L\n");
+        assert_eq!(recount(&fixed), fixed, "counting twice changes nothing");
+        assert_eq!(files_in(&fixed), vec!["x".to_string(), "y".to_string()]);
+        // An empty line in a change is an empty line of context.
+        assert_eq!(recount("--- a/z\n+++ b/z\n@@ -1 +1 @@\n a\n\n-b\n+B\n"), "--- a/z\n+++ b/z\n@@ -1,3 +1,3 @@\n a\n \n-b\n+B\n");
+        // Text after the lines is left out of the count, blank lines before it too.
+        assert_eq!(recount("@@ -1 +1 @@\n-a\n-b\n+c\n\nThat's all.\n"), "@@ -1,2 +1,1 @@\n-a\n-b\n+c\n\nThat's all.\n");
+    }
+
+    #[test]
+    fn recount_lets_a_plain_two_file_diff_land_whole() {
+        let dir = dir_with(&[("x", "a\n"), ("y", "c\n")]);
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n";
+        apply(&dir, plain, false, false).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(dir.join("y")).unwrap(), "d\n");
+        apply(&dir, plain, true, false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("y")).unwrap(), "c\n", "and back");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lines_that_read_the_same_everywhere_change_exactly_where_named() {
+        // Every line is "}", so git can't find a place by its text: the
+        // numbers alone have to be right, the second's counting the first's.
+        let dir = dir_with(&[("f.txt", &"}\n".repeat(10))]);
+        let places = vec![at("f.txt", 3, 3, "}", "A\nA2"), at("f.txt", 5, 6, "}\n}", ""), at("f.txt", 8, 8, "}", "B")];
+        let now = applied(&dir, places, "f.txt");
+        assert_eq!(now, "}\n}\nA\nA2\n}\n}\nB\n}\n}\n", "{now}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_counts_an_empty_line() {
+        assert_eq!(split(""), Vec::<&str>::new());
+        assert_eq!(split("\n"), vec![""]);
+        assert_eq!(split("a\r\nb"), vec!["a", "b"]);
+        assert_eq!(split("a\n\n"), vec!["a", ""]);
     }
 }

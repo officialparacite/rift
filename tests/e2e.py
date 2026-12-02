@@ -489,7 +489,7 @@ try:
         assert (out["files"][0]["add"], out["files"][0]["del"]) == (2, 1), out["files"][0]
         kinds = [l["kind"] for h in out["files"][0]["hunks"] for l in h["lines"]]
         assert kinds == ["-", "+", "+"], kinds
-        assert out["patch"].startswith("--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n"), out["patch"]
+        assert out["patch"].startswith("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n"), out["patch"]
         # Nothing changed yet.
         assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
 
@@ -545,10 +545,96 @@ try:
         assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n", "all or nothing"
         rift("apply", "--root", repo, "--patch", path, "--only", "src/app.ts", "--reverse")
         assert open(f"{repo}/src/app.ts").read() == "const x = 1;\nexport default x;\n"
+        # And whole, with no "diff --git" lines between the files: both land,
+        # and backwards both go back.
+        out = rift("apply", "--root", repo, "--patch", path)
+        assert out["files"] == ["a.txt", "src/app.ts"], out
+        assert open(f"{repo}/a.txt").read() == "ONE\ntwo\nthree\n"
+        assert open(f"{repo}/src/app.ts").read() == "const x = 2;\nexport default x;\n"
+        rift("apply", "--root", repo, "--patch", out["undo"], "--reverse")
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
+        assert open(f"{repo}/src/app.ts").read() == "const x = 1;\nexport default x;\n"
         out = rift("apply", "--root", repo, "--patch", path, "--only", "nothing.txt", code=1)
         assert "nothing for nothing.txt" in out["message"], out
 
     ok("a patch across files: all of it or none, and --only leaves the rest alone", check_many_files)
+
+    def check_many_places():
+        # Two answered places in one file, named bottom first: one part of
+        # the patch, both land, and each is a change of its own for --only.
+        write(f"{repo}/thirty.txt", "".join(f"line {i}\n" for i in range(1, 31)))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "thirty")
+        two = {"rift": 1, "places": [
+            {"file": "thirty.txt", "lines": [29, 29], "code": "line 29", "replace_with": "Y"},
+            {"file": "thirty.txt", "lines": [2, 2], "code": "line 2", "replace_with": "X\nX and a half"},
+            {"file": "a.txt", "lines": [3, 3], "code": "three", "replace_with": "THREE"}]}
+        out = rift("patch", "--root", repo, "--message", msg(two, "two.json"))
+        assert out["lands"] is True and out["why"] is None, out
+        assert [f["path"] for f in out["files"]] == ["thirty.txt", "a.txt"], out["files"]
+        hunks = out["files"][0]["hunks"]
+        assert [(h["old_start"], h["new_start"]) for h in hunks] == [(2, 2), (29, 30)], hunks
+        done = rift("apply", "--root", repo, "--message", msg(two, "two.json"))
+        now = open(f"{repo}/thirty.txt").read().split("\n")
+        assert (now[1], now[2], now[29], len(now)) == ("X", "X and a half", "Y", 32), now
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nTHREE\n"
+        rift("apply", "--root", repo, "--patch", done["undo"], "--reverse")
+        assert git(repo, "status", "--porcelain") == "", "all put back"
+        # Only the second change of the file: the first line stays as it was.
+        rift("apply", "--root", repo, "--message", msg(two, "two.json"), "--only", "thirty.txt@2")
+        now = open(f"{repo}/thirty.txt").read().split("\n")
+        assert (now[1], now[28]) == ("line 2", "Y"), now
+        git(repo, "checkout", "--", "thirty.txt")
+        # Two places that share a line: no telling which answer wins.
+        both = {"rift": 1, "places": [
+            {"file": "thirty.txt", "lines": [4, 6], "code": "line 4\nline 5\nline 6", "replace_with": "A"},
+            {"file": "thirty.txt", "lines": [6, 7], "code": "line 6\nline 7", "replace_with": "B"}]}
+        out = rift("apply", "--root", repo, "--message", msg(both, "both.json"), code=1)
+        assert out["code"] == "bad_message" and out["message"] == "two places in thirty.txt share lines: 4-6 and 6-7", out
+        assert git(repo, "status", "--porcelain") == "", "nothing moved"
+
+    ok("a message with several places: one file's places are one part, each its own change; shared lines refused", check_many_places)
+
+    def check_line_endings():
+        # A file written with \r\n keeps them; a file with no newline at its
+        # end still has none, and its last line can be changed.
+        with open(f"{repo}/win.txt", "wb") as f:
+            f.write(b"one\r\ntwo\r\nthree\r\n")
+        with open(f"{repo}/open.txt", "wb") as f:
+            f.write(b"one\ntwo\nthree")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "endings")
+        m = {"rift": 1, "places": [
+            {"file": "win.txt", "lines": [2, 2], "code": "two", "replace_with": "TWO\nand a half"},
+            {"file": "open.txt", "lines": [3, 3], "code": "three", "replace_with": "THREE"}]}
+        out = rift("patch", "--root", repo, "--message", msg(m, "endings.json"))
+        assert out["lands"] is True, out
+        done = rift("apply", "--root", repo, "--message", msg(m, "endings.json"))
+        assert open(f"{repo}/win.txt", "rb").read() == b"one\r\nTWO\r\nand a half\r\nthree\r\n"
+        assert open(f"{repo}/open.txt", "rb").read() == b"one\ntwo\nTHREE"
+        rift("apply", "--root", repo, "--patch", done["undo"], "--reverse")
+        assert git(repo, "status", "--porcelain") == "", "and back, byte for byte"
+
+    ok("a change keeps a file's line endings: \\r\\n, and no newline at the end", check_line_endings)
+
+    def check_counts_by_hand():
+        # An agent's patch whose @@ counts are wrong, in a plain diff of two
+        # files: Rift counts the lines, shows them, and they land.
+        hand = ("--- a/a.txt\n+++ b/a.txt\n@@ -1,9 +1,9 @@\n-one\n+ONE\n two\n"
+                "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-const x = 1;\n-export default x;\n+export default 2;\n")
+        path = os.path.join(TMP2, "hand.diff")
+        write(path, hand)
+        out = rift("patch", "--root", repo, "--patch", path)
+        assert out["lands"] is True, out
+        assert [(f["path"], f["add"], f["del"]) for f in out["files"]] == [("a.txt", 1, 1), ("src/app.ts", 1, 2)], out["files"]
+        assert "@@ -1,2 +1,2 @@" in out["patch"] and "@@ -1,2 +1,1 @@" in out["patch"], out["patch"]
+        done = rift("apply", "--root", repo, "--patch", path)
+        assert open(f"{repo}/a.txt").read() == "ONE\ntwo\nthree\n"
+        assert open(f"{repo}/src/app.ts").read() == "export default 2;\n"
+        rift("apply", "--root", repo, "--patch", done["undo"], "--reverse")
+        assert git(repo, "status", "--porcelain") == "", "and back"
+
+    ok("a patch whose @@ counts were written by hand still lands, file by file", check_counts_by_hand)
 
     def check_propose():
         patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n"
