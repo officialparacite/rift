@@ -1,96 +1,96 @@
 # rift
 
-Review changes in the terminal. rift lists every changed file in a git repo and shows each one's diff, drawn by [delta](https://github.com/dandavison/delta), in an [fzf](https://github.com/junegunn/fzf) window. It's built like [rg-fzf](https://github.com/officialparacite/rg-fzf), and the plan for the rest (comments for the agent, jump points, search over the changes) is in [DESIGN.md](DESIGN.md).
+Rift shows what changed in your code, next to the agent you're changing it
+with. You point at lines, send them to the agent's chat, and take its answer
+back as a change you keep or throw away.
 
-## What it does now (DESIGN.md phases 0 and 1)
+It has two halves:
 
-- Lists every changed file: the working tree against HEAD, with new (untracked) files, renames, deletions and binary files. Each row shows its status, path and lines added/removed.
-- `Alt-S` switches to only the unstaged changes, then only the staged ones, then back to all.
-- The preview is delta's diff: line numbers, side by side (`Alt-D`), wrapping (`Alt-W`), on the right or on top (`Alt-O`). `Alt-F` previews the file itself instead.
-- `Ctrl-O` shows the diff full screen in delta's pager; quitting it comes back to the same place.
-- `Ctrl-E` opens the file in `$EDITOR` at its first change.
-- The list reloads by itself when files change (an agent editing them, a `git add`), keeping the cursor on the same file.
-- With two files, rift shows their diff, inside a repo or not.
-- `Enter` prints the selected files, so rift can feed other commands: `rift | xargs nvim`. `Alt-Enter` prints them as JSON.
+- **this program**, which reads repositories and writes JSON;
+- **the panel**, which lives in the side column of the RAM layout for
+  [Herdr](https://herdr.dev) (`mods/ram/rift.js` in
+  [herdr-ram](https://github.com/officialparacite/herdr-ram)) and does the
+  drawing, the keys and the mouse.
 
-## Requirements
+Everything hard happens here, so it can be tested without a window, and the
+panel stays a panel.
 
-git, fzf 0.74 or newer, delta, bat, jq, perl, and bash 4 or newer (on macOS, `brew install bash`; macOS's own `/bin/bash` is 3.2). curl is optional: without it the list doesn't reload by itself (`Ctrl-R` still does).
+## Using it
 
-## Install
-
-```bash
-ln -s ~/Repos/rift/rift ~/.local/bin/rift   # any folder on your PATH
+```
+rift scan --root DIR [--root DIR...]     what changed, per folder
+rift diff --root DIR --path FILE         one file's diff, coloured
+rift version
 ```
 
-## Usage
+| Option | What it does |
+|---|---|
+| `--source worktree` | everything since the last commit, staged or not (the default) |
+| `--source commit --rev REV` | one commit's own change |
+| `--context N` | lines of unchanged code around each change (3) |
+| `--no-syntax` | skip the colours |
+| `--no-words` | skip the marks on the words that changed |
+| `--json` | JSON even in a terminal |
 
-```bash
-rift                     # every change in this repo
-rift src/ README.md      # only these files and folders
-rift --staged            # start with the staged changes (--unstaged: the unstaged ones)
-rift a.txt b.txt         # the diff of two files
-rift --no-git a b        # two files, even inside a repo (--git: treat them as repo paths)
-rift -- --syntax-theme=Nord   # options after -- go to delta
-```
+A folder that isn't a git repository is not a mistake: it comes back with no
+repository and no files, because changes get into such a folder through Rift
+itself.
 
-rift sets its own look for delta (boxed file names, line numbers, red and green lines). Options given after `--` win over it. Don't pass the ones rift's keys switch (`--side-by-side`, `--line-numbers`): rift's keys can't turn them off then.
+## What it answers
 
-## Keys
+`scan` gives one entry per folder: the repository (name, branch, what's to
+push and pull), then every changed file with its letter (`A` added, `M`
+changed, `D` deleted, `R` renamed, `U` conflict) and how many lines it adds
+and removes.
 
-| Key | What it does |
-|-----|--------------|
-| `Enter` | Print the selected files (or the current one) and exit |
-| `Alt-Enter` | Print the selected files as JSON and exit |
-| `Tab` / `Shift-Tab` | Select the file and move down / up |
-| `Ctrl-E` | Open the file in `$EDITOR` at its first change |
-| `Ctrl-O` | Show the diff full screen (`q` goes back) |
-| `Ctrl-R` | Reload the list |
-| `Alt-S` | Next set of changes: all, unstaged, staged |
-| `Alt-F` | Preview the file itself instead of its diff (and back) |
-| `Alt-D` | Side by side or unified diff |
-| `Alt-N` | Line numbers on or off |
-| `Alt-W` | Wrap long lines on or off |
-| `Alt-O` | Preview on the right or on top |
-| `Ctrl-D` / `Ctrl-U` | Scroll the preview down / up |
-| `Ctrl-P` | Hide or show the preview |
-| `Alt-/` or `F1` | Show the keys in the preview (again: back) |
-| `Esc` | Exit |
-
-Typing fuzzy-filters the list by status and path. The box above the list shows the keys, each named by what it does next (`M-d: side_by_side` turns side by side on, then reads `M-d: unified`).
-
-JSON from `Alt-Enter`:
+`diff` gives one file's hunks. Each line says whether it is context, removed
+or added, its number in the old and the new file, its text, and that text cut
+into **parts**:
 
 ```json
-{
-  "repo": "/Users/you/Repos/app",
-  "mode": "all",
-  "files": [
-    { "file": "src/app.ts", "old": null, "status": "M", "added": 2, "removed": 1 }
-  ]
-}
+{ "kind": "+", "old": null, "new": 2, "text": "    let x = 2;",
+  "parts": [ { "text": "    ", "class": null, "word": false },
+             { "text": "let", "class": "keyword", "word": false },
+             { "text": " x = ", "class": null, "word": false },
+             { "text": "2", "class": "number", "word": true } ] }
 ```
 
-`status` is git's letter (`M`, `A`, `D`, `R`, `C`, `T`, `U`) or `untracked`; `old` is the old path of a rename; `added`/`removed` are null for binary files.
+`class` is what the piece *is* (`keyword`, `string`, `comment`, `function`,
+`type`, `number`, `constant`), never a colour: the panel paints it in the
+layout's own theme. `word` marks the pieces that differ from the line this
+one replaces, so only what really changed is lit.
 
-## In Herdr
+Colours come from each version of the file as a whole, not from the diff's own
+lines, because a quote or a comment that opened higher up decides what the
+lines under it are.
 
-The RAM layout in `~/.config/herdr-app` has a rift level: click the GIT region of a space (or press `ctrl-b r`) and rift opens in a new tab named rift, at that space's repo. Quitting rift closes that tab and goes back to the tab you came from.
+## When it can't
+
+Every refusal carries a short code (`no_folder`, `not_a_repo`, `no_such_file`,
+`bad_args`, `git_failed`, `no_git`), a sentence, and often a line of help. In a
+terminal it is drawn the way rustc and nushell draw theirs; anywhere else it
+comes back as JSON, so the panel can show it without reading prose.
 
 ## Tests
 
-```bash
-python3 tests/test_rift.py
+```
+cargo test             the parsing, the words, the colours (no git, no files)
+python3 tests/e2e.py   the real binary on real repositories in a temp folder
 ```
 
-Runs the real script in a pseudo-terminal with real fzf, delta and bat, presses keys and reads fzf's state through rift's socket. Takes about two minutes and ends with `0 failure(s)`.
+The end-to-end tests make repositories with git, change files, run `rift` and
+check the answers against what git says: every kind of change, a repository
+with no commit, a detached head, names with spaces, quotes and accents, CRLF
+files, a file with no newline at the end, a 400-file change, and every way it
+can refuse.
 
-## How it works
+## Before this
 
-Like rg-fzf: one bash script that fzf calls back for each part (`__rows`, `__preview`, `__key`, ...), with its state as small files in a private temp folder that's removed on exit. Rows carry the path, old path, status and counts in hidden fields separated by NUL + `:` (a path can't contain a NUL), so names with spaces or colons work. A background loop checks `git status` (and the changed files' sizes and times) every 1.5 seconds and, when something changed, tells fzf to reload through its socket, which lives in that private folder.
+The first rift was a bash script around [fzf](https://github.com/junegunn/fzf)
+and [delta](https://github.com/dandavison/delta). It is in this repository's
+history, up to `docs: Describe RAM's rift level`, and the thinking behind it is
+in `DESIGN.md` and `features.md`.
 
-## Limitations
+## License
 
-- File names containing a newline or a tab show up wrong.
-- In staged mode, `Ctrl-E` opens the working tree copy of the file.
-- `Enter` in a rift started by Herdr's RAM layout prints and exits, which closes its tab.
+MIT.

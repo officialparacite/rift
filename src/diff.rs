@@ -1,0 +1,418 @@
+//! Reading a unified diff, and finding the words that changed inside a
+//! changed line.
+//!
+//! git writes the diff; Rift only takes it apart, so moved code, renames and
+//! binary files behave exactly as they do in `git diff`.
+use crate::syntax::{Class, Span};
+
+#[derive(Debug, Clone)]
+pub struct Line {
+    /// ' ' unchanged, '-' removed, '+' added, '\\' git's "no newline at end
+    /// of file" note.
+    pub kind: char,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hunk {
+    pub header: String,
+    /// What git puts after the @@: the function or section the hunk is in.
+    pub section: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<Line>,
+}
+
+/// The hunks of one file's diff. Everything before the first @@ (git's file
+/// headers) is dropped: the panel already knows which file it asked about.
+pub fn parse(diff: &str) -> Vec<Hunk> {
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut old = 0u32;
+    let mut new = 0u32;
+    for raw in diff.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("@@") {
+            if let Some(h) = head(line) {
+                old = h.old_start;
+                new = h.new_start;
+                hunks.push(h);
+            }
+            continue;
+        }
+        let Some(h) = hunks.last_mut() else { continue };
+        // The text after a diff's last newline is nothing, not a line.
+        if line.is_empty() {
+            continue;
+        }
+        // A new file's headers end the hunks of the one before.
+        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+            continue;
+        }
+        let mut chars = line.chars();
+        let kind = chars.next().unwrap_or(' ');
+        let text = chars.as_str().to_string();
+        match kind {
+            '-' => {
+                h.lines.push(Line { kind, old: Some(old), new: None, text });
+                old += 1;
+            }
+            '+' => {
+                h.lines.push(Line { kind, old: None, new: Some(new), text });
+                new += 1;
+            }
+            ' ' => {
+                h.lines.push(Line { kind, old: Some(old), new: Some(new), text });
+                old += 1;
+                new += 1;
+            }
+            '\\' => h.lines.push(Line { kind, old: None, new: None, text }),
+            _ => {}
+        }
+    }
+    hunks
+}
+
+fn head(line: &str) -> Option<Hunk> {
+    let rest = line.strip_prefix("@@")?.trim_start();
+    let (ranges, section) = match rest.split_once("@@") {
+        Some((a, b)) => (a.trim(), b.trim().to_string()),
+        None => (rest.trim(), String::new()),
+    };
+    let mut parts = ranges.split_whitespace();
+    let (old_start, old_lines) = span(parts.next()?.strip_prefix('-')?)?;
+    let (new_start, new_lines) = span(parts.next()?.strip_prefix('+')?)?;
+    Some(Hunk {
+        header: line.to_string(),
+        section,
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
+        lines: Vec::new(),
+    })
+}
+
+/// "12,3" or "12". A range of 0 lines starts *after* the line it names, which
+/// is how git writes a pure insertion; the first line is then 1, as the
+/// numbers Rift shows count from there.
+fn span(text: &str) -> Option<(u32, u32)> {
+    let (start, count) = match text.split_once(',') {
+        Some((a, b)) => (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?),
+        None => (text.parse::<u32>().ok()?, 1),
+    };
+    Some((if count == 0 { start + 1 } else { start }, count))
+}
+
+// ---------------------------------------------------------------- words
+
+/// Which removed line goes with which added line, inside one hunk: a run of
+/// removed lines followed by a run of added ones, paired in order. Pairs are
+/// what the word-level marks are worked out from.
+pub fn pairs(h: &Hunk) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < h.lines.len() {
+        if h.lines[i].kind != '-' {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < h.lines.len() && h.lines[i].kind == '-' {
+            i += 1;
+        }
+        let removed = from..i;
+        let adds = i;
+        while i < h.lines.len() && h.lines[i].kind == '+' {
+            i += 1;
+        }
+        let added = adds..i;
+        for (a, b) in removed.clone().zip(added.clone()) {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Words are runs of letters, digits and underscores; everything else is one
+/// character of its own, and a run of spaces is one word, so an indent
+/// change shows as one mark instead of many.
+fn words(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let word = c.is_alphanumeric() || c == '_';
+        let space = c == ' ' || c == '\t';
+        let mut j = i + 1;
+        if word {
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+        } else if space {
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                j += 1;
+            }
+        }
+        out.push((i, j));
+        i = j;
+    }
+    out
+}
+
+/// The characters that differ between two lines, as ranges in each. None when
+/// the lines have too little in common to pair up (then the whole line reads
+/// as changed, which is the truth) or when they are too long to compare
+/// word by word.
+pub fn changed_words(a: &str, b: &str) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (aw, bw) = (words(a), words(b));
+    if aw.is_empty() || bw.is_empty() || aw.len() * bw.len() > 250_000 {
+        return None;
+    }
+    let piece = |c: &Vec<char>, r: (usize, usize)| c[r.0..r.1].iter().collect::<String>();
+    let at: Vec<String> = aw.iter().map(|&r| piece(&ac, r)).collect();
+    let bt: Vec<String> = bw.iter().map(|&r| piece(&bc, r)).collect();
+    // The longest run of words both lines share, in order.
+    let (n, m) = (at.len(), bt.len());
+    let mut table = vec![0u32; (n + 1) * (m + 1)];
+    let w = m + 1;
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * w + j] = if at[i] == bt[j] {
+                table[(i + 1) * w + j + 1] + 1
+            } else {
+                table[(i + 1) * w + j].max(table[i * w + j + 1])
+            };
+        }
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut shared_words = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if at[i] == bt[j] {
+            if !at[i].trim().is_empty() {
+                shared_words += 1;
+            }
+            i += 1;
+            j += 1;
+        } else if table[(i + 1) * w + j] >= table[i * w + j + 1] {
+            left.push(aw[i]);
+            i += 1;
+        } else {
+            right.push(bw[j]);
+            j += 1;
+        }
+    }
+    while i < n {
+        left.push(aw[i]);
+        i += 1;
+    }
+    while j < m {
+        right.push(bw[j]);
+        j += 1;
+    }
+    // Two lines that share almost nothing aren't a changed line, they're a
+    // different line: marking words in them would be noise. Spaces don't
+    // count as something shared, or every pair of lines would look related.
+    let meaningful = at
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .count()
+        .max(bt.iter().filter(|t| !t.trim().is_empty()).count());
+    if meaningful > 0 && (shared_words as f64) / (meaningful as f64) < 0.25 {
+        return None;
+    }
+    Some((join(left), join(right)))
+}
+
+/// Ranges that touch become one.
+fn join(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if last.1 >= r.0 => last.1 = last.1.max(r.1),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- parts
+
+/// One piece of a line as the panel draws it: the text, what it is, and
+/// whether it is part of what changed on that line.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub text: String,
+    pub class: Option<&'static str>,
+    pub word: bool,
+}
+
+/// A line cut into pieces at every border its colors and its changed words
+/// put there, so the panel only has to draw them in order.
+pub fn parts(text: &str, spans: &[Span], words: &[(usize, usize)]) -> Vec<Part> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut cuts: Vec<usize> = vec![0, chars.len()];
+    for &(a, b, _) in spans {
+        cuts.push(a.min(chars.len()));
+        cuts.push(b.min(chars.len()));
+    }
+    for &(a, b) in words {
+        cuts.push(a.min(chars.len()));
+        cuts.push(b.min(chars.len()));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let class_at = |i: usize| spans.iter().find(|&&(a, b, _)| i >= a && i < b).map(|&(_, _, c): &Span| c);
+    let word_at = |i: usize| words.iter().any(|&(a, b)| i >= a && i < b);
+    let mut out: Vec<Part> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let class: Option<Class> = class_at(a);
+        let word = word_at(a);
+        let name = class.map(Class::as_str);
+        // Pieces that look the same join up again, so a line is a handful of
+        // parts rather than one per character.
+        if let Some(last) = out.last_mut() {
+            if last.class == name && last.word == word {
+                last.text.extend(chars[a..b].iter());
+                continue;
+            }
+        }
+        out.push(Part { text: chars[a..b].iter().collect(), class: name, word });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A real diff, line by line (a \ at the end of a Rust string eats the
+    // next line's indent, and a diff's leading spaces are its meaning).
+    const SAMPLE: &str = concat!(
+        "diff --git a/a.rs b/a.rs\n",
+        "index 111..222 100644\n",
+        "--- a/a.rs\n",
+        "+++ b/a.rs\n",
+        "@@ -1,4 +1,5 @@ fn main\n",
+        " fn main() {\n",
+        "-    let x = 1;\n",
+        "+    let x = 2;\n",
+        "+    // added\n",
+        "     println!();\n",
+        " }\n",
+    );
+
+    #[test]
+    fn reads_a_hunk_and_numbers_its_lines() {
+        let hunks = parse(SAMPLE);
+        assert_eq!(hunks.len(), 1);
+        let h = &hunks[0];
+        assert_eq!((h.old_start, h.old_lines, h.new_start, h.new_lines), (1, 4, 1, 5));
+        assert_eq!(h.section, "fn main");
+        let got: Vec<(char, Option<u32>, Option<u32>, &str)> =
+            h.lines.iter().map(|l| (l.kind, l.old, l.new, l.text.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (' ', Some(1), Some(1), "fn main() {"),
+                ('-', Some(2), None, "    let x = 1;"),
+                ('+', None, Some(2), "    let x = 2;"),
+                ('+', None, Some(3), "    // added"),
+                (' ', Some(3), Some(4), "    println!();"),
+                (' ', Some(4), Some(5), "}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_text_after_the_last_newline_is_not_a_line() {
+        let hunks = parse("@@ -1,1 +1,1 @@\n-a\n+b\n");
+        assert_eq!(hunks[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn keeps_gits_no_newline_note_and_reads_several_files() {
+        let hunks = parse("@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\ndiff --git a/b b/b\n@@ -1 +1 @@\n-c\n+d\n");
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].lines.iter().filter(|l| l.kind == '\\').count(), 1);
+        assert_eq!(hunks[1].lines[0].text, "c");
+    }
+
+    #[test]
+    fn a_range_of_no_lines_starts_after_the_line_it_names() {
+        assert_eq!(span("12,3"), Some((12, 3)));
+        assert_eq!(span("12"), Some((12, 1)));
+        assert_eq!(span("0,0"), Some((1, 0)));
+        assert_eq!(span("nope"), None);
+    }
+
+    #[test]
+    fn pairs_removed_lines_with_the_added_ones_after_them() {
+        let h = &parse("@@ -1,3 +1,3 @@\n a\n-b\n-c\n+B\n+C\n d\n")[0];
+        assert_eq!(pairs(h), vec![(1, 3), (2, 4)]);
+        // More added than removed: only the ones that have a partner.
+        let h2 = &parse("@@ -1,1 +1,3 @@\n-b\n+B\n+x\n+y\n")[0];
+        assert_eq!(pairs(h2), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn marks_the_words_that_changed() {
+        let (left, right) = changed_words("    let x = 1;", "    let x = 2;").unwrap();
+        assert_eq!(left, vec![(12, 13)]);
+        assert_eq!(right, vec![(12, 13)]);
+        // Two lines with nothing in common aren't a changed line.
+        assert_eq!(changed_words("let x = 1;", "fn other(a, b) {}"), None);
+        // An indent change is one mark, not one per space.
+        let (_, added) = changed_words("let x = 1;", "    let x = 1;").unwrap();
+        assert_eq!(added, vec![(0, 4)]);
+    }
+
+    #[test]
+    fn a_line_is_cut_into_parts_at_every_border() {
+        let spans: Vec<Span> = vec![(0, 3, Class::Keyword), (8, 9, Class::Number)];
+        let words = vec![(8, 9)];
+        let parts = parts("let x = 1;", &spans, &words);
+        let got: Vec<(&str, Option<&str>, bool)> =
+            parts.iter().map(|p| (p.text.as_str(), p.class, p.word)).collect();
+        assert_eq!(
+            got,
+            vec![("let", Some("keyword"), false), (" x = ", None, false), ("1", Some("number"), true), (";", None, false)]
+        );
+    }
+
+    #[test]
+    fn parts_of_a_plain_line_are_one_piece() {
+        let one = parts("plain text", &[], &[]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].text, "plain text");
+        assert!(one[0].class.is_none());
+        assert_eq!(parts(" ", &[], &[]).len(), 1);
+        assert!(parts("", &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn parts_count_characters_not_bytes() {
+        // The spans and words a diff carries are character offsets, so a line
+        // with an emoji or an accent still cuts where it should.
+        let spans: Vec<Span> = vec![(0, 2, Class::Str)];
+        let parts = parts("héllo", &spans, &[(4, 5)]);
+        let got: Vec<(&str, Option<&str>, bool)> =
+            parts.iter().map(|p| (p.text.as_str(), p.class, p.word)).collect();
+        assert_eq!(got, vec![("hé", Some("string"), false), ("ll", None, false), ("o", None, true)]);
+    }
+}

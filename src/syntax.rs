@@ -1,0 +1,236 @@
+//! Syntax colors.
+//!
+//! Rift doesn't pick colors: it says what each piece of a line *is* (a
+//! keyword, a string, a comment) and the panel paints that in the layout's
+//! own theme. So one list of names, small on purpose, has to carry every
+//! language.
+//!
+//! Each file version is coloured whole, then the diff's lines take their
+//! pieces by line number. Colouring only the lines a diff shows would get
+//! strings and comments wrong, because a quote three lines above decides
+//! what the line under it is.
+use std::sync::OnceLock;
+use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Keyword,
+    Str,
+    Comment,
+    Function,
+    Type,
+    Number,
+    Constant,
+}
+
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Keyword => "keyword",
+            Class::Str => "string",
+            Class::Comment => "comment",
+            Class::Function => "function",
+            Class::Type => "type",
+            Class::Number => "number",
+            Class::Constant => "constant",
+        }
+    }
+}
+
+/// A piece of one line: the characters from `start` up to `end`, and what
+/// they are. Offsets count characters, not bytes, so the panel can slice the
+/// text it was given.
+pub type Span = (usize, usize, Class);
+
+fn syntaxes() -> &'static SyntaxSet {
+    static SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+/// The language's name for a path ("Rust"), or None when nothing matches.
+pub fn language(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ss = syntaxes();
+    let by_name = ss.find_syntax_by_extension(name);
+    let by_ext = name.rsplit_once('.').and_then(|(_, e)| ss.find_syntax_by_extension(e));
+    by_name.or(by_ext).map(|s| s.name.clone())
+}
+
+/// Every line of `content`, each as the pieces that have a class. A line with
+/// nothing but plain text gets an empty list. None when the language is
+/// unknown or the file is too big to be worth colouring.
+pub fn highlight(path: &str, content: &str, max_bytes: usize) -> Option<Vec<Vec<Span>>> {
+    if content.len() > max_bytes {
+        return None;
+    }
+    let ss = syntaxes();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let syntax = ss
+        .find_syntax_by_extension(name)
+        .or_else(|| name.rsplit_once('.').and_then(|(_, e)| ss.find_syntax_by_extension(e)))?;
+    let mut state = ParseState::new(syntax);
+    let mut stack = ScopeStack::new();
+    let mut out = Vec::new();
+    for line in content.split_inclusive('\n') {
+        let ops = match state.parse_line(line, ss) {
+            Ok(ops) => ops,
+            // A line the grammar chokes on: that line has no colors, and the
+            // rest of the file still gets them.
+            Err(_) => {
+                out.push(Vec::new());
+                continue;
+            }
+        };
+        out.push(spans_of(line, &ops, &mut stack));
+    }
+    Some(out)
+}
+
+/// The scope stack walked across one line, turned into our few classes.
+/// `ops` are byte offsets into the line; the spans are character offsets.
+fn spans_of(line: &str, ops: &[(usize, ScopeStackOp)], stack: &mut ScopeStack) -> Vec<Span> {
+    // Where each byte offset lands in characters, and the characters without
+    // the line's own newline (the diff's text has none).
+    let mut chars_at = Vec::with_capacity(line.len() + 1);
+    let mut n = 0usize;
+    for (i, _) in line.char_indices() {
+        while chars_at.len() <= i {
+            chars_at.push(n);
+        }
+        n += 1;
+    }
+    while chars_at.len() <= line.len() {
+        chars_at.push(n);
+    }
+    let visible = line.trim_end_matches(['\n', '\r']).chars().count();
+    let mut out: Vec<Span> = Vec::new();
+    let mut last = 0usize;
+    let push = |from: usize, to: usize, class: Option<Class>, out: &mut Vec<Span>| {
+        let (a, b) = (chars_at[from].min(visible), chars_at[to].min(visible));
+        if a >= b {
+            return;
+        }
+        if let Some(c) = class {
+            // One run of the same class instead of many touching ones.
+            if let Some(prev) = out.last_mut() {
+                if prev.2 == c && prev.1 == a {
+                    prev.1 = b;
+                    return;
+                }
+            }
+            out.push((a, b, c));
+        }
+    };
+    for (i, op) in ops {
+        let i = (*i).min(line.len());
+        if i > last {
+            push(last, i, class_of(stack), &mut out);
+        }
+        let _ = stack.apply(op);
+        last = i;
+    }
+    if last < line.len() {
+        push(last, line.len(), class_of(stack), &mut out);
+    }
+    out
+}
+
+/// The innermost scope that means something to us.
+fn class_of(stack: &ScopeStack) -> Option<Class> {
+    for scope in stack.as_slice().iter().rev() {
+        if let Some(c) = class_from(scope) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn class_from(scope: &Scope) -> Option<Class> {
+    let name = scope.build_string();
+    let n = name.as_str();
+    if n.starts_with("comment") {
+        Some(Class::Comment)
+    } else if n.starts_with("string") || n.starts_with("constant.character.escape") {
+        Some(Class::Str)
+    } else if n.starts_with("constant.numeric") {
+        Some(Class::Number)
+    } else if n.starts_with("constant") || n.starts_with("variable.other.constant") {
+        Some(Class::Constant)
+    } else if n.starts_with("keyword") || n.starts_with("storage") {
+        Some(Class::Keyword)
+    } else if n.starts_with("entity.name.function")
+        || n.starts_with("support.function")
+        || n.starts_with("meta.function-call")
+        || n.starts_with("variable.function")
+    {
+        Some(Class::Function)
+    } else if n.starts_with("entity.name.type")
+        || n.starts_with("entity.name.class")
+        || n.starts_with("entity.name.struct")
+        || n.starts_with("entity.name.enum")
+        || n.starts_with("entity.name.trait")
+        || n.starts_with("entity.name.namespace")
+        || n.starts_with("entity.name.tag")
+        || n.starts_with("entity.other.inherited-class")
+        || n.starts_with("support.type")
+        || n.starts_with("support.class")
+        || n.starts_with("markup.heading")
+    {
+        Some(Class::Type)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classes(path: &str, content: &str) -> Vec<Vec<(usize, usize, &'static str)>> {
+        highlight(path, content, 1 << 20)
+            .unwrap()
+            .into_iter()
+            .map(|line| line.into_iter().map(|(a, b, c)| (a, b, c.as_str())).collect())
+            .collect()
+    }
+
+    #[test]
+    fn knows_the_language_from_the_name() {
+        assert_eq!(language("src/main.rs").as_deref(), Some("Rust"));
+        assert_eq!(language("a/b/app.js").as_deref(), Some("JavaScript"));
+        assert_eq!(language("Makefile").as_deref(), Some("Makefile"));
+        assert_eq!(language("notes.zzz"), None);
+    }
+
+    #[test]
+    fn says_what_each_piece_of_a_line_is() {
+        let got = classes("a.rs", "fn main() {\n    let x = 1; // why\n}\n");
+        assert_eq!(got[0][0], (0, 2, "keyword"), "fn is a keyword");
+        assert_eq!(got[0][1], (3, 7, "function"), "main() is a call");
+        // "    let x = 1; // why"
+        assert!(got[1].contains(&(4, 7, "keyword")), "let: {:?}", got[1]);
+        assert!(got[1].contains(&(12, 13, "number")), "1: {:?}", got[1]);
+        assert!(got[1].contains(&(15, 21, "comment")), "// why: {:?}", got[1]);
+    }
+
+    #[test]
+    fn a_line_inside_a_comment_that_opened_above_is_a_comment() {
+        // This is why whole files are coloured and not the diff's own lines.
+        let got = classes("a.rs", "/* open\nstill a comment\n*/\nfn x() {}\n");
+        assert_eq!(got[1], vec![(0, 15, "comment")]);
+        assert_eq!(got[3][0], (0, 2, "keyword"));
+    }
+
+    #[test]
+    fn offsets_count_characters_so_a_line_with_an_emoji_still_lines_up() {
+        let got = classes("a.rs", "let s = \"héllo 🙂\";\n");
+        let string = got[0].iter().find(|&&(_, _, c)| c == "string").copied();
+        assert_eq!(string, Some((8, 17, "string")), "{:?}", got[0]);
+    }
+
+    #[test]
+    fn an_unknown_language_or_a_huge_file_has_no_colours() {
+        assert!(highlight("notes.zzz", "anything", 1 << 20).is_none());
+        assert!(highlight("a.rs", "fn x() {}", 4).is_none());
+    }
+}

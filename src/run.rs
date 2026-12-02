@@ -1,0 +1,100 @@
+//! Running `git`. Everything Rift knows about a repository comes from the git
+//! program, never a library, so it behaves exactly as the person's own git
+//! does (their config, their hooks, their worktrees).
+use crate::err::{Code, Error, Result};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Command;
+
+/// Flags on every read: they stop git writing anything under .git. Without
+/// them a status refreshes the index, the folder watch sees the write, and
+/// the next refresh starts all over again (RAM learned this the hard way).
+/// `safe.bareRepository=explicit` keeps a bare repo inside a clone from
+/// running its filters.
+const READ: &[&str] = &[
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "safe.bareRepository=explicit",
+];
+
+pub struct Out {
+    pub code: i32,
+    pub out: Vec<u8>,
+    pub err: String,
+}
+
+impl Out {
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+    /// stdout as text. A path git prints that isn't UTF-8 keeps a marker
+    /// character rather than failing the whole read.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
+    }
+    /// The last line of stderr, which is where git puts the reason.
+    pub fn why(&self) -> String {
+        self.err.trim().lines().last().unwrap_or("").to_string()
+    }
+}
+
+/// Runs git in `cwd` with Rift's read flags in front.
+pub fn git<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
+    let mut cmd = Command::new("git");
+    cmd.args(READ);
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    at(cmd, cwd)
+}
+
+/// Runs git without the read flags, for commands that must write (apply).
+pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    at(cmd, cwd)
+}
+
+fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {
+    match cmd.output() {
+        Ok(o) => Ok(Out {
+            code: o.status.code().unwrap_or(-1),
+            out: o.stdout,
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::new(
+            Code::NoGit,
+            "git isn't installed, or isn't on PATH",
+        )
+        .help("Rift reads repositories by running git itself")),
+        Err(e) => Err(Error::new(Code::GitFailed, format!("can't run git: {e}")).at(cwd.display().to_string())),
+    }
+}
+
+/// Fails with git's own reason. `what` names the step, for the message.
+pub fn need(out: Out, what: &str, at: &Path) -> Result<Out> {
+    if out.ok() {
+        return Ok(out);
+    }
+    let why = out.why();
+    Err(Error::new(
+        Code::GitFailed,
+        if why.is_empty() { format!("{what} failed") } else { format!("{what}: {why}") },
+    )
+    .at(at.display().to_string()))
+}
+
+/// The folder must be there and be a folder; its real path comes back, so
+/// every path Rift prints agrees (on macOS /tmp is really /private/tmp).
+pub fn folder(path: &str) -> Result<std::path::PathBuf> {
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(Error::new(Code::NoFolder, format!("no such folder: {path}")));
+    }
+    if !p.is_dir() {
+        return Err(Error::new(Code::NoFolder, format!("not a folder: {path}")));
+    }
+    p.canonicalize().map_err(|e| crate::err::io(&format!("can't read {path}"), e))
+}

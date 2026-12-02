@@ -1,0 +1,24 @@
+[package]
+name = "rift"
+version = "0.1.0"
+edition = "2021"
+description = "Reads what changed in a folder and writes it as JSON, for Rift's panel in Herdr"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "rift"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Errors that read like rustc's and nushell's.
+miette = { version = "7", features = ["fancy"] }
+thiserror = "2"
+# Syntax colors. default-fancy is the pure-Rust regex engine (no C).
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+
+[profile.release]
+opt-level = 2
+strip = true
