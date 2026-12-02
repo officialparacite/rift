@@ -251,30 +251,51 @@ fn hunk_counts(patch: &str) -> Vec<(String, usize)> {
 /// in and which change inside that file (0 = the file's own header lines).
 /// Headers are found by their shape, so a removed line that reads like one
 /// (a diff of a diff) isn't mistaken for a file of its own: `--- ` only
-/// starts a file when `+++ ` follows it.
+/// starts a file when `+++ ` follows it and a hunk's `@@` follows that. A
+/// removed `-- x` and an added `++ y` that end a hunk read exactly like that,
+/// so when the hunk's own counts end on those two lines they stay its lines.
 fn walk(patch: &str, mut each: impl FnMut(&str, usize, &str)) {
     let lines: Vec<&str> = patch.split_inclusive('\n').collect();
+    let bare = |i: usize| lines.get(i).map(|l| l.trim_end_matches(['\n', '\r'])).unwrap_or("");
     let mut file = String::new();
     let mut nth = 0usize;
+    // What the hunk being read still has to come, by its @@ counts.
+    let (mut left_old, mut left_new) = (0u32, 0u32);
     for (i, line) in lines.iter().enumerate() {
-        let bare = line.trim_end_matches(['\n', '\r']);
-        let next = lines.get(i + 1).map(|l| l.trim_end_matches(['\n', '\r'])).unwrap_or("");
-        if let Some(rest) = bare.strip_prefix("diff --git ") {
+        let this = bare(i);
+        let header = this.starts_with("--- ")
+            && bare(i + 1).starts_with("+++ ")
+            && bare(i + 2).starts_with("@@")
+            && !(left_old == 1 && left_new == 1);
+        if let Some(rest) = this.strip_prefix("diff --git ") {
             // "diff --git a/x b/y": the second path is the one it becomes.
             let last = rest.split(' ').next_back().unwrap_or("");
             file = last.strip_prefix("b/").unwrap_or(last).to_string();
             nth = 0;
-        } else if bare.starts_with("--- ") && next.starts_with("+++ ") {
+            (left_old, left_new) = (0, 0);
+        } else if header {
             // The name it ends up with, else the one it had (a deletion).
-            if let Some(first) = side_path(next).or_else(|| side_path(bare)) {
+            if let Some(first) = side_path(bare(i + 1)).or_else(|| side_path(this)) {
                 // The same file as the "diff --git" line above, if there was one.
                 if first != file {
                     file = first;
                     nth = 0;
                 }
             }
-        } else if bare.starts_with("@@ ") {
+            (left_old, left_new) = (0, 0);
+        } else if this.starts_with("@@ ") {
             nth += 1;
+            (left_old, left_new) = crate::diff::head(this).map(|h| (h.old_lines, h.new_lines)).unwrap_or((0, 0));
+        } else if nth > 0 && !(this.starts_with("+++ ") && bare(i.wrapping_sub(1)).starts_with("--- ") && left_old == 0 && left_new == 0) {
+            match this.chars().next() {
+                Some('-') => left_old = left_old.saturating_sub(1),
+                Some('+') => left_new = left_new.saturating_sub(1),
+                Some(' ') => {
+                    left_old = left_old.saturating_sub(1);
+                    left_new = left_new.saturating_sub(1);
+                }
+                _ => {}
+            }
         }
         each(&file, nth, line);
     }
@@ -498,6 +519,26 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         assert_eq!(files_in(text), vec!["notes.diff".to_string()]);
         let one = picks(text, &["notes.diff@1".to_string()]).unwrap();
         assert_eq!(only(text, &one), text, "all of it is that one change");
+    }
+
+    #[test]
+    fn a_removed_and_an_added_line_that_read_like_headers_stay_lines() {
+        // "-- old" removed and "++ new" added, with no context after them (a
+        // patch made with -U0), then the file's next change: the counts end
+        // exactly on those two lines, so they are its lines, not a new file.
+        let text = "--- a/q.sql\n+++ b/q.sql\n@@ -3 +3 @@\n--- old\n+++ new\n@@ -9 +9 @@\n-a\n+b\n";
+        assert_eq!(files_in(text), vec!["q.sql".to_string()]);
+        let two = picks(text, &["q.sql@2".to_string()]).unwrap();
+        assert_eq!(only(text, &two), "--- a/q.sql\n+++ b/q.sql\n@@ -9 +9 @@\n-a\n+b\n");
+        // In the middle of a hunk the pair isn't followed by @@, so it never
+        // was a header.
+        let mid = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n keep\n";
+        assert_eq!(files_in(mid), vec!["q.sql".to_string()]);
+        // A plain diff of two files (no "diff --git" lines) still splits.
+        let two_files = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n";
+        assert_eq!(files_in(two_files), vec!["x".to_string(), "y".to_string()]);
+        let y = picks(two_files, &["y".to_string()]).unwrap();
+        assert_eq!(only(two_files, &y), "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n");
     }
 
     #[test]

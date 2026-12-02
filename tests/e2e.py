@@ -264,6 +264,29 @@ try:
 
     ok("names with spaces, quotes and accents; a very long line; no newline at the end; CRLF", check_odd)
 
+    def check_header_shaped_lines():
+        # In SQL a comment starts "-- ": removed, git writes it "--- old",
+        # and an added "++ x" reads "+++ x"; both stay lines of the diff.
+        sql = os.path.join(TMP, "sql")
+        os.makedirs(sql)
+        git(sql, "init", "-q", "-b", "main")
+        write(f"{sql}/q.sql", "-- old\nselect 1;\n-- gone\n")
+        git(sql, "add", "-A")
+        git(sql, "commit", "-q", "-m", "one")
+        write(f"{sql}/q.sql", "-- new\nselect 1;\n++ x\n")
+        got = lines_of(rift("diff", "--root", sql, "--path", "q.sql"))
+        assert got == [("-", 1, None, "-- old"), ("+", None, 1, "-- new"), (" ", 2, 2, "select 1;"),
+                       ("-", 3, None, "-- gone"), ("+", None, 3, "++ x")], got
+        # Taking that change back out finds it whole.
+        d = rift("diff", "--root", sql, "--path", "q.sql")
+        with open(os.path.join(TMP, "sql.diff"), "w") as fh:
+            fh.write(d["patch"])
+        assert [f["path"] for f in rift("patch", "--root", sql, "--patch", os.path.join(TMP, "sql.diff"))["files"]] == ["q.sql"]
+        rift("apply", "--root", sql, "--patch", os.path.join(TMP, "sql.diff"), "--reverse")
+        assert open(f"{sql}/q.sql").read() == "-- old\nselect 1;\n-- gone\n"
+
+    ok("diff: removed and added lines that read like file headers stay lines", check_header_shaped_lines)
+
     # ---------------------------------------------------------------- folders that aren't repos
     def check_plain_folder():
         plain = os.path.join(TMP, "plain")
@@ -286,6 +309,14 @@ try:
         bad = out["roots"][2]
         assert bad["ok"] is False and bad["error"]["code"] == "no_folder", bad
         assert bad["root"].endswith("nope"), bad
+        # Each answer names the --root it is for, spelled as given: the real
+        # path can differ (here a link on the way, or a trailing slash).
+        odd = os.path.join(TMP, "via-link")
+        os.symlink(repo, odd)
+        again = rift("scan", "--root", odd + "/", "--root", plain)["roots"]
+        assert [x["given"] for x in again] == [odd + "/", plain], again
+        assert again[0]["root"] == os.path.realpath(repo) and again[0]["repo"]["name"] == "api", again[0]["root"]
+        assert [x["given"] for x in out["roots"]] == [repo, plain, os.path.join(TMP, "nope")]
 
     ok("several folders at once: one that can't be read doesn't stop the others", check_many_roots)
 
@@ -761,6 +792,16 @@ try:
         assert changed == [("-", 15, None, "a15"), ("+", None, 15, "A15")], changed
         assert len(d["hunks"]) == 1, "line 1's change, already seen, isn't in it"
         assert any(p["class"] for l in d["hunks"][0]["lines"] for p in l["parts"]) is False, "plain text has no colours"
+        # Staged or new to git is git's own status, whatever is compared, so
+        # the panel can leave a staged file to git here too.
+        write(f"{r}/fresh.txt", "new\n")
+        git(r, "add", "a.txt")
+        got = {f["path"]: f for f in one_root("--root", r, "--source", "seen")["files"]}
+        assert got["a.txt"]["staged"] is True and got["a.txt"]["untracked"] is False, got["a.txt"]
+        assert got["fresh.txt"]["untracked"] is True and got["fresh.txt"]["staged"] is False, got["fresh.txt"]
+        git(r, "reset", "-q", "a.txt")
+        os.remove(f"{r}/fresh.txt")
+        assert one_root("--root", r, "--source", "seen")["files"][0]["staged"] is False
         # One file at a time: b.txt reviewed, c.txt still to look at.
         write(f"{r}/b.txt", "B\n")
         write(f"{r}/c.txt", "C\n")
@@ -805,10 +846,15 @@ try:
         # Compared with the first round: a.txt changed after it (line 15).
         first_round = one_root("--root", r, "--source", "seen", "--back", str(len(rounds) - 1))
         assert "a.txt" in {p[0] for p in paths(first_round)}, paths(first_round)
-        # Further back than there were rounds is said, for that folder.
+        # Further back than there were rounds is the first round, for that
+        # folder (another may have more), and says how far back it went.
         far = one_root("--root", r, "--source", "seen", "--back", "99")
-        assert far["error"]["code"] == "bad_args" and "rounds of review" in far["error"]["message"], far
-        assert rift("diff", "--root", r, "--path", "a.txt", "--source", "seen", "--back", "99", code=1)["code"] == "bad_args"
+        assert far["error"] is None and far["back"] == len(rounds) - 1, far
+        assert paths(far) == paths(first_round), (paths(far), paths(first_round))
+        assert first_round["back"] == len(rounds) - 1 and one_root("--root", r, "--source", "seen")["back"] == 0
+        assert one_root("--root", r)["back"] is None
+        assert rift("diff", "--root", r, "--path", "a.txt", "--source", "seen", "--back", "99") == \
+            rift("diff", "--root", r, "--path", "a.txt", "--source", "seen", "--back", str(len(rounds) - 1))
         # Forget it all: since you last looked is since the last commit again.
         rift("seen", "--root", r, "--clear")
         assert one_root("--root", r, "--source", "seen")["seen"] is None

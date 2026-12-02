@@ -44,8 +44,9 @@ itself (`rift apply` works there too, with `git apply` acting as `patch`).
 
 ## What it answers
 
-`scan` gives one entry per folder: the repository (name, branch, what's to
-push and pull), then every changed file with its letter (`A` added, `M`
+`scan` gives one entry per folder, in the order given: the folder as given
+(`given`) and its real path (`root`), the repository (name, branch, what's
+to push and pull), then every changed file with its letter (`A` added, `M`
 changed, `D` deleted, `R` renamed, `U` conflict) and how many lines it adds
 and removes.
 
@@ -76,7 +77,9 @@ lines under it are.
 repository, or each `--path`. `--source seen` then shows only what changed
 after that, so an agent's second round of edits doesn't hide in its first.
 Each review is a round: `rift seen --list` lists them (the last first), and
-`--source seen --back N` compares with the one N rounds before the last.
+`--source seen --back N` compares with the one N rounds before the last (a
+repository with fewer rounds, with its first; `scan` says how far back each
+went as `back`).
 The record is one git tree in a ref of the worktree's own
 (`refs/worktree/rift/seen`): it moves only when you say so, `git log --all`
 doesn't list it, `git gc` keeps it, and the index and the files are never

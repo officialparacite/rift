@@ -303,9 +303,12 @@ fn do_scan(f: &Flags) -> Result<Value> {
 }
 
 /// One folder's answer. A folder that can't be read doesn't stop the others:
-/// its own error travels with it, so the panel can show it on that row.
+/// its own error travels with it, so the panel can show it on that row. Each
+/// answer says which `--root` it is for as `given`, spelled as it was given:
+/// `root` is the folder's real path, which can be spelled otherwise (on
+/// macOS /tmp is /private/tmp, and a name's case is the disk's).
 fn scan_one(given: &str, source: &Source) -> Value {
-    match scan_try(given, source) {
+    let mut v = match scan_try(given, source) {
         Ok(v) => v,
         Err(e) => json!({
             "root": given,
@@ -317,7 +320,9 @@ fn scan_one(given: &str, source: &Source) -> Value {
             "del": 0,
             "error": e.json(),
         }),
-    }
+    };
+    v["given"] = Value::from(given);
+    v
 }
 
 fn scan_try(given: &str, source: &Source) -> Result<Value> {
@@ -362,6 +367,12 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         "seen": seen::tree(&repo),
         // How many rounds of review the record has (H and L step through them).
         "rounds": seen::rounds(&repo).len(),
+        // (--source seen) how many rounds back this repository compares
+        // with: fewer than asked when it has fewer reviews.
+        "back": match source {
+            Source::Seen(back) => Value::from(seen::back_here(&repo, *back)),
+            _ => Value::Null,
+        },
         "unseen": match source {
             Source::Worktree if seen::tree(&repo).is_some() => {
                 Value::from(seen::files(&repo, 0)?.into_iter().map(|f| f.path).collect::<Vec<_>>())

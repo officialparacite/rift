@@ -68,17 +68,22 @@ pub fn rounds(repo: &Repo) -> Vec<Round> {
     rounds
 }
 
-/// What "since you last looked" compares with: the reviewed tree (BACK
-/// rounds ago), else the last commit (the empty tree in a repository with no
-/// commit).
-pub fn base(repo: &Repo, back: u32) -> Result<String> {
-    match tree_at(repo, back) {
-        Some(t) => Ok(t),
-        None if back == 0 => Ok(repo.base.clone()),
-        None => Err(Error::new(Code::BadArgs, format!("there are only {} rounds of review here", rounds(repo).len()))
-            .help("--back counts the reviews before the last one, from 0")
-            .at(repo.top.display().to_string())),
+/// How many rounds back a repository can go for BACK: one with fewer
+/// reviews than that compares with its first one (one never reviewed, with
+/// the last commit), so stepping back through one repository's reviews
+/// doesn't leave the others with nothing to show.
+pub fn back_here(repo: &Repo, back: u32) -> u32 {
+    if back == 0 {
+        return 0;
     }
+    back.min((rounds(repo).len() as u32).saturating_sub(1))
+}
+
+/// What "since you last looked" compares with: the reviewed tree (BACK
+/// rounds ago, or the first one when there were fewer), else the last commit
+/// (the empty tree in a repository with no commit).
+pub fn base(repo: &Repo, back: u32) -> Result<String> {
+    Ok(tree_at(repo, back_here(repo, back)).unwrap_or_else(|| repo.base.clone()))
 }
 
 /// An index file of Rift's own in /tmp, removed when it goes out of scope.
@@ -157,6 +162,18 @@ pub fn files(repo: &Repo, back: u32) -> Result<Vec<File>> {
             f.add = add;
             f.del = del;
             f.binary = binary;
+        }
+    }
+    // Whether a file is staged, new to git or in a conflict is git's own
+    // status, whatever is compared: the panel leaves a staged file's change
+    // to git when asked to throw it away, as it does since the last commit.
+    if let Ok(now) = scan::worktree_files(repo) {
+        for f in &mut files {
+            if let Some(w) = now.iter().find(|w| w.path == f.path) {
+                f.staged = w.staged;
+                f.untracked = w.untracked;
+                f.conflict = w.conflict;
+            }
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));

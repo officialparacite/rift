@@ -29,54 +29,73 @@ pub struct Hunk {
 
 /// The hunks of one file's diff. Everything before the first @@ (git's file
 /// headers) is dropped: the panel already knows which file it asked about.
+///
+/// A hunk's lines run to the next @@ or `diff --git`. When they add up to
+/// the counts its @@ promised (git's own diffs always do), every one of them
+/// is a line of the hunk, so a removed `-- note` (which reads `--- note`)
+/// stays a line. When they don't (a patch someone wrote, or a plain diff
+/// whose next file starts with `--- a/x` and `+++ b/x`), lines shaped like
+/// file headers are taken for headers, as before.
 pub fn parse(diff: &str) -> Vec<Hunk> {
+    let lines: Vec<&str> = diff.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut hunks: Vec<Hunk> = Vec::new();
-    let mut old = 0u32;
-    let mut new = 0u32;
-    for raw in diff.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.starts_with("@@") {
-            if let Some(h) = head(line) {
-                old = h.old_start;
-                new = h.new_start;
-                hunks.push(h);
-            }
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(mut h) = lines[i].starts_with("@@").then(|| head(lines[i])).flatten() else {
+            i += 1;
             continue;
+        };
+        let start = i + 1;
+        let mut end = start;
+        while end < lines.len() && !lines[end].starts_with("@@") && !lines[end].starts_with("diff --git ") {
+            end += 1;
         }
-        let Some(h) = hunks.last_mut() else { continue };
-        // The text after a diff's last newline is nothing, not a line.
-        if line.is_empty() {
-            continue;
-        }
-        // A new file's headers end the hunks of the one before.
-        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue;
-        }
-        let mut chars = line.chars();
-        let kind = chars.next().unwrap_or(' ');
-        let text = chars.as_str().to_string();
-        match kind {
-            '-' => {
-                h.lines.push(Line { kind, old: Some(old), new: None, text });
-                old += 1;
+        let body = &lines[start..end];
+        let (o, n) = body.iter().fold((0u32, 0u32), |(o, n), l| match l.chars().next() {
+            Some('-') => (o + 1, n),
+            Some('+') => (o, n + 1),
+            Some(' ') => (o + 1, n + 1),
+            _ => (o, n),
+        });
+        let exact = o == h.old_lines && n == h.new_lines;
+        let mut old = h.old_start;
+        let mut new = h.new_start;
+        for line in body {
+            // The text after a diff's last newline is nothing, not a line.
+            if line.is_empty() {
+                continue;
             }
-            '+' => {
-                h.lines.push(Line { kind, old: None, new: Some(new), text });
-                new += 1;
+            if !exact && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+                continue;
             }
-            ' ' => {
-                h.lines.push(Line { kind, old: Some(old), new: Some(new), text });
-                old += 1;
-                new += 1;
+            let mut chars = line.chars();
+            let kind = chars.next().unwrap_or(' ');
+            let text = chars.as_str().to_string();
+            match kind {
+                '-' => {
+                    h.lines.push(Line { kind, old: Some(old), new: None, text });
+                    old += 1;
+                }
+                '+' => {
+                    h.lines.push(Line { kind, old: None, new: Some(new), text });
+                    new += 1;
+                }
+                ' ' => {
+                    h.lines.push(Line { kind, old: Some(old), new: Some(new), text });
+                    old += 1;
+                    new += 1;
+                }
+                '\\' => h.lines.push(Line { kind, old: None, new: None, text }),
+                _ => {}
             }
-            '\\' => h.lines.push(Line { kind, old: None, new: None, text }),
-            _ => {}
         }
+        hunks.push(h);
+        i = end;
     }
     hunks
 }
 
-fn head(line: &str) -> Option<Hunk> {
+pub(crate) fn head(line: &str) -> Option<Hunk> {
     let rest = line.strip_prefix("@@")?.trim_start();
     let (ranges, section) = match rest.split_once("@@") {
         Some((a, b)) => (a.trim(), b.trim().to_string()),
@@ -351,6 +370,23 @@ mod tests {
         assert_eq!(hunks.len(), 2);
         assert_eq!(hunks[0].lines.iter().filter(|l| l.kind == '\\').count(), 1);
         assert_eq!(hunks[1].lines[0].text, "c");
+    }
+
+    #[test]
+    fn a_removed_line_that_reads_like_a_header_stays_a_line() {
+        // In a .sql file "-- note" is removed and "++ x" added: git writes
+        // them "--- note" and "+++ x", and its counts say they belong.
+        let h = &parse("@@ -1,2 +1,3 @@\n--- note\n+-- new\n+++ x\n same\n")[0];
+        let seen: Vec<(char, Option<u32>, Option<u32>, &str)> =
+            h.lines.iter().map(|l| (l.kind, l.old, l.new, l.text.as_str())).collect();
+        assert_eq!(seen, vec![('-', Some(1), None, "-- note"), ('+', None, Some(1), "-- new"),
+            ('+', None, Some(2), "++ x"), (' ', Some(2), Some(3), "same")]);
+        // A plain diff of two files: the second file's headers sit between
+        // the hunks, and the counts don't take them in.
+        let two = parse("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n");
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].lines.len(), 2);
+        assert_eq!(two[1].lines[0].text, "c");
     }
 
     #[test]
