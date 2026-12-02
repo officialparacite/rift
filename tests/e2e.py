@@ -794,9 +794,25 @@ try:
         got = {p[0]: p[1] for p in paths(one_root("--root", r, "--source", "seen"))}
         assert got.get("a2.txt") == "R" and "a.txt" not in got, got
         os.rename(f"{r}/a2.txt", f"{r}/a.txt")
+        # Each review is a round, kept in the record's own history: the last
+        # first, with what it was.
+        rounds = rift("seen", "--root", r, "--list")["rounds"]
+        whats = [x["what"] for x in rounds]
+        # (Reviewing never.txt changed nothing, so it isn't a round.)
+        assert whats[:3] == ["reviewed 3 paths", "put back", "reviewed b.txt"], whats
+        assert whats[-1] == "reviewed everything" and [x["back"] for x in rounds] == list(range(len(rounds))), rounds
+        assert one_root("--root", r, "--source", "seen")["rounds"] == len(rounds)
+        # Compared with the first round: a.txt changed after it (line 15).
+        first_round = one_root("--root", r, "--source", "seen", "--back", str(len(rounds) - 1))
+        assert "a.txt" in {p[0] for p in paths(first_round)}, paths(first_round)
+        # Further back than there were rounds is said, for that folder.
+        far = one_root("--root", r, "--source", "seen", "--back", "99")
+        assert far["error"]["code"] == "bad_args" and "rounds of review" in far["error"]["message"], far
+        assert rift("diff", "--root", r, "--path", "a.txt", "--source", "seen", "--back", "99", code=1)["code"] == "bad_args"
         # Forget it all: since you last looked is since the last commit again.
         rift("seen", "--root", r, "--clear")
         assert one_root("--root", r, "--source", "seen")["seen"] is None
+        assert rift("seen", "--root", r, "--list")["rounds"] == [], "and its rounds with it"
         assert paths(one_root("--root", r, "--source", "seen")) == paths(one_root("--root", r))
         # What isn't allowed is said.
         assert rift("seen", "--root", r, "--set", "nope", code=1)["code"] == "bad_args"

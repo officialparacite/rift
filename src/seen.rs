@@ -23,7 +23,15 @@ const BIG: u64 = 8 << 20;
 
 /// The reviewed tree, if one was recorded and git still has it.
 pub fn tree(repo: &Repo) -> Option<String> {
-    let out = git(&repo.top, &["rev-parse", "-q", "--verify", &format!("{REF}^{{tree}}")]).ok()?;
+    tree_at(repo, 0)
+}
+
+/// The tree of the review BACK rounds before the last (0 is the last). Each
+/// review is a round: the ref keeps its own history (a reflog), so earlier
+/// rounds can be compared with too.
+pub fn tree_at(repo: &Repo, back: u32) -> Option<String> {
+    let at = if back == 0 { REF.to_string() } else { format!("{REF}@{{{back}}}") };
+    let out = git(&repo.top, &["rev-parse", "-q", "--verify", &format!("{at}^{{tree}}")]).ok()?;
     if !out.ok() {
         return None;
     }
@@ -31,10 +39,46 @@ pub fn tree(repo: &Repo) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// What "since you last looked" compares with: the reviewed tree, else the
-/// last commit (the empty tree in a repository with no commit).
-pub fn base(repo: &Repo) -> String {
-    tree(repo).unwrap_or_else(|| repo.base.clone())
+/// One round of review: its tree, when, and what it said.
+pub struct Round {
+    pub tree: String,
+    pub when: u64,
+    pub what: String,
+}
+
+/// Every round, the last first, as the ref's own history has them.
+pub fn rounds(repo: &Repo) -> Vec<Round> {
+    let Ok(out) = git(&repo.top, &["rev-parse", "--path-format=absolute", "--git-path", &format!("logs/{REF}")]) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(out.text().trim()) else { return Vec::new() };
+    let mut rounds: Vec<Round> = text
+        .lines()
+        .filter_map(|line| {
+            // "old new Name <email> 1796199081 +0530\tmessage"
+            let (head, what) = line.split_once('\t').unwrap_or((line, ""));
+            let mut parts = head.split(' ');
+            let _old = parts.next()?;
+            let new = parts.next()?.to_string();
+            let when = head.rsplit(' ').nth(1).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+            Some(Round { tree: new, when, what: what.trim_start_matches("rift: ").to_string() })
+        })
+        .collect();
+    rounds.reverse();
+    rounds
+}
+
+/// What "since you last looked" compares with: the reviewed tree (BACK
+/// rounds ago), else the last commit (the empty tree in a repository with no
+/// commit).
+pub fn base(repo: &Repo, back: u32) -> Result<String> {
+    match tree_at(repo, back) {
+        Some(t) => Ok(t),
+        None if back == 0 => Ok(repo.base.clone()),
+        None => Err(Error::new(Code::BadArgs, format!("there are only {} rounds of review here", rounds(repo).len()))
+            .help("--back counts the reviews before the last one, from 0")
+            .at(repo.top.display().to_string())),
+    }
 }
 
 /// An index file of Rift's own in /tmp, removed when it goes out of scope.
@@ -93,8 +137,8 @@ fn big_new_files(repo: &Repo) -> Result<Vec<String>> {
 
 /// The files that changed since you last looked, with their letters and
 /// counts.
-pub fn files(repo: &Repo) -> Result<Vec<File>> {
-    let base = base(repo);
+pub fn files(repo: &Repo, back: u32) -> Result<Vec<File>> {
+    let base = base(repo, back)?;
     let ix = worktree(repo)?;
     let names = need(
         git_index(&repo.top, &ix.path, &["diff", "--cached", "-M", "--name-status", "-z", "--no-ext-diff", &base])?,
@@ -119,8 +163,8 @@ pub fn files(repo: &Repo) -> Result<Vec<File>> {
 }
 
 /// One file's diff since you last looked.
-pub fn file_diff(repo: &Repo, file: &File, context: u32) -> Result<String> {
-    let base = base(repo);
+pub fn file_diff(repo: &Repo, file: &File, context: u32, back: u32) -> Result<String> {
+    let base = base(repo, back)?;
     let ix = worktree(repo)?;
     let ctx = format!("-U{context}");
     let mut args: Vec<&str> =
@@ -133,12 +177,12 @@ pub fn file_diff(repo: &Repo, file: &File, context: u32) -> Result<String> {
 }
 
 /// The file as you last looked at it, for the colours.
-pub fn old_text(repo: &Repo, file: &File) -> Option<String> {
+pub fn old_text(repo: &Repo, file: &File, back: u32) -> Option<String> {
     if file.status == 'A' {
         return None;
     }
     let path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
-    scan::show_text(repo, &format!("{}:{path}", base(repo)))
+    scan::show_text(repo, &format!("{}:{path}", base(repo, back).ok()?))
 }
 
 /// Records the files as they are now as reviewed: all of them, or only
@@ -176,14 +220,21 @@ pub fn mark(repo: &Repo, paths: &[String]) -> Result<(Option<String>, String)> {
         ix
     };
     let t = need(git_index(&repo.top, &ix.path, &["write-tree"])?, "git write-tree", &repo.top)?.text().trim().to_string();
-    set(repo, Some(&t))?;
+    let what = match paths.len() {
+        0 => "reviewed everything".to_string(),
+        1 => format!("reviewed {}", paths[0]),
+        n => format!("reviewed {n} paths"),
+    };
+    set(repo, Some(&t), &what)?;
     Ok((before, t))
 }
 
-/// Puts the reviewed tree back to TREE, or forgets it (None).
-pub fn set(repo: &Repo, tree: Option<&str>) -> Result<()> {
+/// Puts the reviewed tree back to TREE (WHAT says why, in the ref's own
+/// history), or forgets it and its history (None).
+pub fn set(repo: &Repo, tree: Option<&str>, what: &str) -> Result<()> {
+    let msg = format!("rift: {what}");
     let out = match tree {
-        Some(t) => git_write(&repo.top, &["update-ref", REF, t])?,
+        Some(t) => git_write(&repo.top, &["update-ref", "--create-reflog", "-m", &msg, REF, t])?,
         None => git_write(&repo.top, &["update-ref", "-d", REF])?,
     };
     need(out, "git update-ref", &repo.top)?;

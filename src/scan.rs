@@ -59,8 +59,8 @@ pub enum Source {
     /// One commit's own change.
     Commit(String),
     /// Since you last looked: what changed after the files were last marked
-    /// reviewed (seen.rs).
-    Seen,
+    /// reviewed (seen.rs), or that many rounds of review before.
+    Seen(u32),
 }
 
 impl Source {
@@ -68,7 +68,7 @@ impl Source {
         match self {
             Source::Worktree => "worktree",
             Source::Commit(_) => "commit",
-            Source::Seen => "seen",
+            Source::Seen(_) => "seen",
         }
     }
     pub fn rev(&self) -> Option<&str> {
@@ -449,7 +449,7 @@ pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Res
             let out = need(git(dir, &args)?, "git diff", dir)?;
             Ok(out.text())
         }
-        Source::Seen => crate::seen::file_diff(repo, file, context),
+        Source::Seen(back) => crate::seen::file_diff(repo, file, context, *back),
         Source::Commit(rev) => {
             let mut args: Vec<&str> = vec![
                 "show",
@@ -518,9 +518,9 @@ pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, O
             };
             (old, new)
         }
-        Source::Seen => {
+        Source::Seen(back) => {
             let new = if file.status == 'D' { None } else { std::fs::read(dir.join(&file.path)).ok().and_then(text_of) };
-            (crate::seen::old_text(repo, file), new)
+            (crate::seen::old_text(repo, file, *back), new)
         }
         Source::Commit(rev) => {
             let old = if file.status == 'A' { None } else { show(repo, &format!("{rev}^:{old_path}")) };

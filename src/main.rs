@@ -90,6 +90,9 @@ struct Flags {
     paths: Vec<String>,
     set: Option<String>,
     clear: bool,
+    /// (seen) list the rounds; (--source seen) how many rounds back.
+    list: bool,
+    back: u32,
 }
 
 impl Flags {
@@ -115,6 +118,8 @@ impl Flags {
             paths: Vec::new(),
             set: None,
             clear: false,
+            list: false,
+            back: 0,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -136,6 +141,11 @@ impl Flags {
                 }
                 "--set" => f.set = Some(value("--set")?),
                 "--clear" => f.clear = true,
+                "--list" => f.list = true,
+                "--back" => {
+                    let v = value("--back")?;
+                    f.back = v.parse().map_err(|_| Error::new(Code::BadArgs, format!("--back wants a number, not {v}")))?;
+                }
                 "--rev" => rev = Some(value("--rev")?),
                 "--source" => kind = value("--source")?,
                 "--context" => {
@@ -179,10 +189,11 @@ impl Flags {
             }
             i += 1;
         }
+        let back = f.back;
         f.source = match kind.as_str() {
             "worktree" => Source::Worktree,
             "commit" => Source::Commit(rev.unwrap_or_else(|| "HEAD".into())),
-            "seen" => Source::Seen,
+            "seen" => Source::Seen(back),
             other => {
                 return Err(Error::new(Code::BadArgs, format!("no such source: {other}"))
                     .help("worktree (everything since the last commit), seen (since you last looked) or commit"))
@@ -231,6 +242,8 @@ Options
   --note TEXT         (propose) what the change is for
   --lines A-B         (show) just those lines, with --context around them
   --text FILE         (places) the text to read places from
+  --back N            (--source seen) N rounds of review before the last
+  --list              (seen) every round of review, the last first
   --set TREE          (seen) put the reviewed state back to TREE
   --clear             (seen) forget what was reviewed
 ";
@@ -304,7 +317,7 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
     };
     let (files, commit) = match source {
         Source::Worktree => (scan::worktree_files(&repo)?, None),
-        Source::Seen => (seen::files(&repo)?, None),
+        Source::Seen(back) => (seen::files(&repo, *back)?, None),
         Source::Commit(rev) => {
             let c = scan::commit_of(&repo, rev)?;
             (scan::commit_files(&repo, rev)?, Some(c))
@@ -328,9 +341,11 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         // last commit, which files changed after you looked (the rest you
         // have reviewed as they are).
         "seen": seen::tree(&repo),
+        // How many rounds of review the record has (H and L step through them).
+        "rounds": seen::rounds(&repo).len(),
         "unseen": match source {
             Source::Worktree if seen::tree(&repo).is_some() => {
-                Value::from(seen::files(&repo)?.into_iter().map(|f| f.path).collect::<Vec<_>>())
+                Value::from(seen::files(&repo, 0)?.into_iter().map(|f| f.path).collect::<Vec<_>>())
             }
             _ => Value::Null,
         },
@@ -384,7 +399,7 @@ fn do_diff(f: &Flags) -> Result<Value> {
     })?;
     let files = match &f.source {
         Source::Worktree => scan::worktree_files(&repo)?,
-        Source::Seen => seen::files(&repo)?,
+        Source::Seen(back) => seen::files(&repo, *back)?,
         Source::Commit(rev) => {
             // Asked about a commit that isn't there, say that, rather than
             // passing git's own usage line on.
@@ -1125,9 +1140,21 @@ fn do_seen(f: &Flags) -> Result<Value> {
         Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
             .help("since you last looked is kept by git, so the folder has to be in a repository")
     })?;
+    if f.list {
+        let rounds = seen::rounds(&repo);
+        return Ok(json!({
+            "rift": 1,
+            "kind": "rounds",
+            "root": dir.display().to_string(),
+            "rounds": rounds.iter().enumerate().map(|(i, r)| json!({
+                "back": i, "tree": r.tree, "when": r.when, "what": r.what,
+            })).collect::<Vec<_>>(),
+            "error": Value::Null,
+        }));
+    }
     let before = seen::tree(&repo);
     let now = if f.clear {
-        seen::set(&repo, None)?;
+        seen::set(&repo, None, "forgot")?;
         None
     } else if let Some(t) = &f.set {
         let ok = run::git(&repo.top, &["cat-file", "-t", t])?;
@@ -1135,7 +1162,7 @@ fn do_seen(f: &Flags) -> Result<Value> {
             return Err(Error::new(Code::BadArgs, format!("{t} isn't a tree git has"))
                 .help("--set takes what rift seen answered as before"));
         }
-        seen::set(&repo, Some(t))?;
+        seen::set(&repo, Some(t), "put back")?;
         Some(t.clone())
     } else {
         Some(seen::mark(&repo, &f.paths)?.1)
