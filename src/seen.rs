@@ -12,7 +12,7 @@ use crate::err::{Code, Error, Result};
 use crate::run::{git, git_index, git_write, need};
 use crate::scan::{self, File, Repo};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const REF: &str = "refs/worktree/rift/seen";
 
@@ -92,20 +92,21 @@ impl Drop for Index {
     }
 }
 
-fn temp_index() -> Index {
-    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+/// In Rift's own folder (yours alone), not loose in /tmp.
+fn temp_index() -> Result<Index> {
+    let dir = crate::patch::keep_dir()?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Index { path: Path::new(&dir).join(format!("rift-index-{}-{nanos}", std::process::id())) }
+    Ok(Index { path: dir.join(format!("index-{}-{nanos}", std::process::id())) })
 }
 
 /// The files as they are now, in an index of Rift's own: a copy of the
 /// repository's index with the working tree added to it (new files too,
 /// ignored ones not). The repository's own index is never written.
 pub fn worktree(repo: &Repo) -> Result<Index> {
-    let ix = temp_index();
+    let ix = temp_index()?;
     let real = need(
         git(&repo.top, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?,
         "git rev-parse",
@@ -193,7 +194,7 @@ pub fn mark(repo: &Repo, paths: &[String]) -> Result<(Option<String>, String)> {
     let ix = if paths.is_empty() {
         worktree(repo)?
     } else {
-        let ix = temp_index();
+        let ix = temp_index()?;
         let from = before.clone().unwrap_or_else(|| repo.base.clone());
         need(git_index(&repo.top, &ix.path, &["read-tree", &from])?, "git read-tree", &repo.top)?;
         // Only the paths git can match: one that is neither on disk nor in

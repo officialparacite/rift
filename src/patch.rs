@@ -296,12 +296,54 @@ pub fn only(patch: &str, keep: &Picks) -> String {
 }
 
 /// Where Rift keeps the patches it applied, so `u` can put them back. In
-/// /tmp on purpose: a restart is allowed to forget them.
+/// /tmp on purpose: a restart is allowed to forget them. Only you can read
+/// it: `$TMPDIR` is yours (macOS gives each user one), and without it, on a
+/// shared /tmp, the folder's name has your user id in it.
 pub fn keep_dir() -> Result<PathBuf> {
-    let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-    let dir = Path::new(&base).join("rift-undo");
-    std::fs::create_dir_all(&dir).map_err(|e| crate::err::io("can't make the undo folder", e))?;
+    let dir = match std::env::var("TMPDIR") {
+        Ok(t) if !t.is_empty() => Path::new(&t).join("rift-undo"),
+        _ => PathBuf::from(format!("/tmp/rift-undo-{}", uid())),
+    };
+    private_dir(&dir)?;
     Ok(dir)
+}
+
+/// The user id Rift runs as.
+#[cfg(unix)]
+pub fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions and can't fail.
+    unsafe { libc::getuid() }
+}
+#[cfg(not(unix))]
+pub fn uid() -> u32 {
+    0
+}
+
+/// DIR, made if it isn't there, readable by nobody else (0700). A folder
+/// that is a link, or that someone else owns, is refused rather than
+/// written into: on a shared /tmp another user could have made it first.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(crate::err::io(&format!("can't make {}", dir.display()), e)),
+        }
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| crate::err::io(&format!("can't read {}", dir.display()), e))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid() {
+            return Err(Error::new(Code::Io, format!("{} isn't a folder of yours, so Rift won't write there", dir.display()))
+                .help("remove it, or set TMPDIR to a folder only you can read"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| crate::err::io(&format!("can't make {} private", dir.display()), e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(|e| crate::err::io("can't make the undo folder", e))?;
+    Ok(())
 }
 
 /// Applies a patch in DIR (a repository's top, or a folder that isn't in
@@ -380,6 +422,25 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         // A new file has /dev/null on the old side, a deleted one on the new.
         assert_eq!(files_in("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n"), vec!["new.txt".to_string()]);
         assert_eq!(files_in("--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"), vec!["gone.txt".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_undo_folder_is_yours_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempdir();
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&open).unwrap();
+        assert_eq!(std::fs::metadata(&open).unwrap().permissions().mode() & 0o777, 0o700, "made private");
+        let made = base.join("made");
+        private_dir(&made).unwrap();
+        assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o700, "made private from the start");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        assert!(private_dir(&link).is_err(), "a link is refused");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
