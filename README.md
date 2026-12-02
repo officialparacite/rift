@@ -21,6 +21,7 @@ panel stays a panel.
 rift scan --root DIR [--root DIR...]     what changed, per folder
 rift diff --root DIR --path FILE         one file's diff, coloured
 rift seen --root DIR [--path FILE...]    you reviewed these: since you last looked starts here
+rift why --root DIR --path FILE --line T which prompt made Kiro write that line
 rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
 rift places --root DIR --text FILE       the file:line places some text names
 rift version
@@ -81,6 +82,16 @@ doesn't list it, `git gc` keeps it, and the index and the files are never
 touched. `--set TREE` puts an earlier record back (what `rift seen` answered
 as `before`), `--clear` forgets it. New files over 8 MB aren't compared (git
 would keep a copy of each); since the last commit still lists them.
+
+## Why did the agent write this?
+
+`rift why --root DIR --path FILE --line TEXT` finds the edit that wrote that
+line in Kiro's session logs (`~/.kiro/sessions`, or `--sessions DIR`): the
+newest `str_replace`, `fs_write` or `fs_append` on that file whose new text
+has the line, the prompt it was answering, and what Kiro said after. The
+logs' format isn't documented and may change, so anything that can't be read
+is skipped, and finding nothing is `found: false`, not an error. Only the
+logs are read.
 
 ## Messages, and making changes
 

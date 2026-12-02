@@ -23,6 +23,7 @@ mod run;
 mod scan;
 mod seen;
 mod syntax;
+mod why;
 
 use err::{Code, Error, Result};
 use scan::{File, Repo, Source};
@@ -93,6 +94,9 @@ struct Flags {
     /// (seen) list the rounds; (--source seen) how many rounds back.
     list: bool,
     back: u32,
+    /// (why) the line of code to find the edit of, and where Kiro's logs are.
+    line: Option<String>,
+    sessions: Option<String>,
 }
 
 impl Flags {
@@ -120,6 +124,8 @@ impl Flags {
             clear: false,
             list: false,
             back: 0,
+            line: None,
+            sessions: None,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -142,6 +148,8 @@ impl Flags {
                 "--set" => f.set = Some(value("--set")?),
                 "--clear" => f.clear = true,
                 "--list" => f.list = true,
+                "--line" => f.line = Some(value("--line")?),
+                "--sessions" => f.sessions = Some(value("--sessions")?),
                 "--back" => {
                     let v = value("--back")?;
                     f.back = v.parse().map_err(|_| Error::new(Code::BadArgs, format!("--back wants a number, not {v}")))?;
@@ -223,6 +231,7 @@ rift reads what changed in a folder and writes it as JSON.
   rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
   rift seen --root DIR [--path FILE...]    you reviewed these (all of them without --path)
+  rift why --root DIR --path FILE --line TEXT   which prompt made Kiro write it
   rift show --root DIR --path FILE         a file as it is now
   rift places --root DIR --text FILE       the file:line places some text names
   rift version
@@ -244,6 +253,8 @@ Options
   --text FILE         (places) the text to read places from
   --back N            (--source seen) N rounds of review before the last
   --list              (seen) every round of review, the last first
+  --line TEXT         (why) the line of code to look for
+  --sessions DIR      (why) Kiro's session logs (~/.kiro/sessions)
   --set TREE          (seen) put the reviewed state back to TREE
   --clear             (seen) forget what was reviewed
 ";
@@ -258,6 +269,7 @@ fn work(f: Flags) -> Result<Value> {
         "propose" | "wrap" => do_propose(&f),
         "show" => do_show(&f),
         "seen" => do_seen(&f),
+        "why" => do_why(&f),
         "places" => do_places(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
         "help" => {
@@ -265,7 +277,7 @@ fn work(f: Flags) -> Result<Value> {
             Ok(json!({ "rift": 1, "kind": "help", "version": VERSION }))
         }
         other => Err(Error::new(Code::BadArgs, format!("no such command: {other}"))
-            .help("scan, diff, check, patch, apply, propose, show, places or version; rift --help explains them")),
+            .help("scan, diff, check, patch, apply, propose, seen, why, show, places or version; rift --help explains them")),
     }
 }
 
@@ -1176,4 +1188,29 @@ fn do_seen(f: &Flags) -> Result<Value> {
         "paths": f.paths,
         "error": Value::Null,
     }))
+}
+
+// ---------------------------------------------------------------- why
+
+/// Which prompt made Kiro write this line: the newest edit in Kiro's session
+/// logs whose new text has it, the prompt that edit answered, and what Kiro
+/// said after. Found nothing is `found: false`, not an error.
+fn do_why(f: &Flags) -> Result<Value> {
+    let path = f.path.clone().ok_or_else(|| Error::new(Code::BadArgs, "--path says which file the line is in"))?;
+    inside(&path)?;
+    let line = f.line.clone().ok_or_else(|| Error::new(Code::BadArgs, "--line is the line of code to look for"))?;
+    let dir = run::folder(&f.root()?)?;
+    let (base, _) = base_of(&dir)?;
+    let sessions = match &f.sessions {
+        Some(s) => std::path::PathBuf::from(s),
+        None => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".kiro/sessions"),
+    };
+    let cut = |s: &str| s.chars().take(4000).collect::<String>();
+    Ok(match why::find(&sessions, &base.join(&path), &line)? {
+        Some(w) => json!({
+            "rift": 1, "kind": "why", "found": true, "when": w.when, "tool": w.tool,
+            "prompt": cut(&w.prompt), "said": cut(&w.said), "session": w.session, "title": w.title, "error": Value::Null,
+        }),
+        None => json!({ "rift": 1, "kind": "why", "found": false, "error": Value::Null }),
+    })
 }

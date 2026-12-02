@@ -883,6 +883,39 @@ try:
 
     ok("throwing a change away and getting it back: a changed file, a new one, an empty one, one change of two", check_discard)
 
+    def check_why():
+        # Kiro's session logs, as a test folder of its own: never the real ones.
+        r = os.path.join(TMP2, "why")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/app.ts", "let x = 1;\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/app.ts", "let x = 2;\nlet y = 3;\n")
+        sess = os.path.join(TMP2, "sessions", "abcd", "sess_1")
+        os.makedirs(sess)
+        write(f"{sess}/session.json", json.dumps({"title": "count better"}))
+        path = os.path.realpath(f"{r}/app.ts")
+        log = [
+            {"timestamp": "2026-12-01T09:00:00Z", "payload": {"type": "user", "content": "make x two and add y"}},
+            {"timestamp": "2026-12-01T09:00:03Z", "payload": {"type": "tool_call", "toolName": "fs_write", "status": "approved",
+             "turnId": "t1", "filePath": path, "args": {"path": path, "text": "let x = 2;\nlet y = 3;\n"}}},
+            {"timestamp": "2026-12-01T09:00:04Z", "payload": {"type": "assistant", "operationType": "Say", "turnId": "t1",
+             "content": "Done: x is 2, and y is new."}},
+        ]
+        write(f"{sess}/messages.jsonl", "".join(json.dumps(l) + "\n" for l in log))
+        sessions = os.path.join(TMP2, "sessions")
+        out = rift("why", "--root", r, "--path", "app.ts", "--line", "let y = 3;", "--sessions", sessions)
+        assert out["found"] is True and out["prompt"] == "make x two and add y", out
+        assert out["said"] == "Done: x is 2, and y is new." and out["title"] == "count better" and out["tool"] == "fs_write", out
+        assert rift("why", "--root", r, "--path", "app.ts", "--line", "let z = 4;", "--sessions", sessions)["found"] is False
+        assert rift("why", "--root", r, "--path", "app.ts", "--line", "x", "--sessions", sessions, code=1)["code"] == "bad_args"
+        assert rift("why", "--root", r, "--path", "../x", "--line", "let y = 3;", code=1)["code"] == "bad_args"
+        # No logs at all: nothing found, not an error.
+        assert rift("why", "--root", r, "--path", "app.ts", "--line", "let y = 3;", "--sessions", "/nonexistent")["found"] is False
+
+    ok("why: the prompt that made Kiro write a line, from its session log", check_why)
+
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
         assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"
