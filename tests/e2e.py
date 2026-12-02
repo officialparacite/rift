@@ -916,6 +916,28 @@ try:
 
     ok("why: the prompt that made Kiro write a line, from its session log", check_why)
 
+    def check_grep():
+        r = os.path.join(TMP2, "grep")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/app.ts", "const a = 1; // TODO old, already committed\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/app.ts", "const a = 1; // TODO old, already committed\nconsole.log(a); // TODO take out\nconst b = 2;\n")
+        write(f"{r}/new.rs", "fn main() {\n    let x = y.unwrap();\n}\n")
+        out = rift("grep", "--root", r, "--find", "todo")
+        got = [(p["file"], p["lines"], p["note"]) for p in out["places"]]
+        assert got == [("app.ts", [2, 2], "console.log(a); // TODO take out")], got
+        assert out["what"] == "TODO, FIXME and XXX" and {x["name"] for x in out["saved"]} == {"todo", "print", "panic", "skip", "lint"}
+        assert [(p["file"], p["lines"]) for p in rift("grep", "--root", r, "--find", "print")["places"]] == [("app.ts", [2, 2])]
+        assert [(p["file"], p["lines"]) for p in rift("grep", "--root", r, "--find", "panic")["places"]] == [("new.rs", [2, 2])], \
+            "a file nobody committed yet counts too"
+        assert [p["lines"] for p in rift("grep", "--root", r, "--line", "const b")["places"]] == [[3, 3]], "any text"
+        e = rift("grep", "--root", r, "--find", "nope", code=1)
+        assert e["code"] == "bad_args" and "todo, print, panic, skip, lint" in e["help"], e
+
+    ok("grep: a saved search (TODO, debug prints, unwrap, skipped tests, lints off) over the lines a change adds", check_grep)
+
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
         assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"

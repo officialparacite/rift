@@ -97,6 +97,8 @@ struct Flags {
     /// (why) the line of code to find the edit of, and where Kiro's logs are.
     line: Option<String>,
     sessions: Option<String>,
+    /// (grep) the saved search to run.
+    find: Option<String>,
 }
 
 impl Flags {
@@ -126,6 +128,7 @@ impl Flags {
             back: 0,
             line: None,
             sessions: None,
+            find: None,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("worktree");
@@ -150,6 +153,7 @@ impl Flags {
                 "--list" => f.list = true,
                 "--line" => f.line = Some(value("--line")?),
                 "--sessions" => f.sessions = Some(value("--sessions")?),
+                "--find" => f.find = Some(value("--find")?),
                 "--back" => {
                     let v = value("--back")?;
                     f.back = v.parse().map_err(|_| Error::new(Code::BadArgs, format!("--back wants a number, not {v}")))?;
@@ -232,6 +236,8 @@ rift reads what changed in a folder and writes it as JSON.
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
   rift seen --root DIR [--path FILE...]    you reviewed these (all of them without --path)
   rift why --root DIR --path FILE --line TEXT   which prompt made Kiro write it
+  rift grep --root DIR --find todo         a saved search over the added lines
+                                           (todo, print, panic, skip, lint)
   rift show --root DIR --path FILE         a file as it is now
   rift places --root DIR --text FILE       the file:line places some text names
   rift version
@@ -270,6 +276,7 @@ fn work(f: Flags) -> Result<Value> {
         "show" => do_show(&f),
         "seen" => do_seen(&f),
         "why" => do_why(&f),
+        "grep" => do_grep(&f),
         "places" => do_places(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
         "help" => {
@@ -277,7 +284,7 @@ fn work(f: Flags) -> Result<Value> {
             Ok(json!({ "rift": 1, "kind": "help", "version": VERSION }))
         }
         other => Err(Error::new(Code::BadArgs, format!("no such command: {other}"))
-            .help("scan, diff, check, patch, apply, propose, seen, why, show, places or version; rift --help explains them")),
+            .help("scan, diff, check, patch, apply, propose, seen, why, grep, show, places or version; rift --help explains them")),
     }
 }
 
@@ -1213,4 +1220,71 @@ fn do_why(f: &Flags) -> Result<Value> {
         }),
         None => json!({ "rift": 1, "kind": "why", "found": false, "error": Value::Null }),
     })
+}
+
+// ---------------------------------------------------------------- saved searches
+
+/// The searches Rift keeps for what agents leave in code, each a few plain
+/// strings (no patterns, so what matches is exactly what's listed).
+const SAVED: &[(&str, &str, &[&str])] = &[
+    ("todo", "TODO, FIXME and XXX", &["TODO", "FIXME", "XXX"]),
+    ("print", "debug prints", &["console.log(", "console.debug(", "print(", "println!(", "eprintln!(", "dbg!(", "System.out.println(", "fmt.Println("]),
+    ("panic", "unwrap, expect and panics", &[".unwrap()", ".expect(", "panic!(", "unreachable!(", "todo!("]),
+    ("skip", "skipped or only tests", &[".skip(", "xit(", "xdescribe(", "it.only(", "describe.only(", "test.only(", "@Ignore", "#[ignore]", "pytest.mark.skip", "@unittest.skip"]),
+    ("lint", "lints turned off", &["eslint-disable", "@ts-ignore", "@ts-expect-error", "#[allow(", "# noqa", "# type: ignore", "//nolint", "// nolint", "#pragma warning disable", "@SuppressWarnings"]),
+];
+
+/// The added lines of every changed file that have one of a saved search's
+/// strings (or --line's text), as places the panel opens: `--find todo`.
+fn do_grep(f: &Flags) -> Result<Value> {
+    let (label, wants): (String, Vec<String>) = match (&f.find, &f.line) {
+        (Some(name), _) => {
+            let (_, label, list) = SAVED.iter().find(|(n, _, _)| n == name).ok_or_else(|| {
+                Error::new(Code::BadArgs, format!("no saved search called {name}"))
+                    .help(format!("one of: {}", SAVED.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")))
+            })?;
+            (label.to_string(), list.iter().map(|s| s.to_string()).collect())
+        }
+        (None, Some(text)) if !text.is_empty() => (format!("\u{201c}{text}\u{201d}"), vec![text.clone()]),
+        _ => return Err(Error::new(Code::BadArgs, "--find names a saved search, or --line is the text to look for")
+            .help(format!("saved: {}", SAVED.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")))),
+    };
+    if f.roots.is_empty() {
+        return Err(Error::new(Code::BadArgs, "--root says which folder to look in"));
+    }
+    let mut places = Vec::new();
+    for given in &f.roots {
+        let dir = run::folder(given)?;
+        let Some(repo) = scan::repo_at(&dir)? else { continue };
+        let files = match &f.source {
+            Source::Worktree => scan::worktree_files(&repo)?,
+            Source::Seen(back) => seen::files(&repo, *back)?,
+            Source::Commit(rev) => scan::commit_files(&repo, rev)?,
+        };
+        for file in files.iter().filter(|x| !x.binary && x.status != 'D') {
+            let Ok(text) = scan::file_diff(&repo, &f.source, file, 0) else { continue };
+            for h in diff::parse(&text) {
+                for l in h.lines.iter().filter(|l| l.kind == '+') {
+                    if wants.iter().any(|w| l.text.contains(w.as_str())) {
+                        let n = l.new.unwrap_or(0);
+                        places.push(json!({
+                            "root": dir.display().to_string(),
+                            "top": repo.top.display().to_string(),
+                            "file": file.path,
+                            "lines": [n, n],
+                            "note": l.text.trim().chars().take(200).collect::<String>(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "rift": 1,
+        "kind": "places",
+        "what": label,
+        "saved": SAVED.iter().map(|(n, l, _)| json!({ "name": n, "label": l })).collect::<Vec<_>>(),
+        "places": places,
+        "error": Value::Null,
+    }))
 }

@@ -22,6 +22,7 @@ rift scan --root DIR [--root DIR...]     what changed, per folder
 rift diff --root DIR --path FILE         one file's diff, coloured
 rift seen --root DIR [--path FILE...]    you reviewed these: since you last looked starts here
 rift why --root DIR --path FILE --line T which prompt made Kiro write that line
+rift grep --root DIR --find todo         a saved search over the lines the changes add
 rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
 rift places --root DIR --text FILE       the file:line places some text names
 rift version
@@ -92,6 +93,15 @@ has the line, the prompt it was answering, and what Kiro said after. The
 logs' format isn't documented and may change, so anything that can't be read
 is skipped, and finding nothing is `found: false`, not an error. Only the
 logs are read.
+
+## Saved searches
+
+`rift grep --find NAME` looks through the lines the changes add (in the view
+`--source` names) for what agents tend to leave behind, and answers with
+places: `todo` (TODO, FIXME, XXX), `print` (debug prints), `panic` (unwrap,
+expect, panics), `skip` (skipped tests, or tests run alone) and `lint` (lints
+turned off). They are plain strings, not patterns, so what matches is exactly
+what's listed. `--line TEXT` looks for any text instead.
 
 ## Messages, and making changes
 
