@@ -30,6 +30,10 @@ pub enum Code {
     ApplyFailed,
     /// Reading or writing a file went wrong.
     Io,
+    /// The file is in a merge conflict: git (lazygit) settles that first.
+    Conflict,
+    /// The file changed since Rift changed it, so an undo would lose that.
+    Changed,
 }
 
 impl Code {
@@ -44,6 +48,8 @@ impl Code {
             Code::BadMessage => "bad_message",
             Code::ApplyFailed => "apply_failed",
             Code::Io => "io",
+            Code::Conflict => "conflict",
+            Code::Changed => "changed",
         }
     }
 }

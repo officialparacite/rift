@@ -6,20 +6,19 @@
 //! paste is taken as yours. The format is for the panel, for `rift propose`,
 //! and for anything that wants to hand Rift a change on purpose.
 //!
-//! Two kinds:
+//! What it carries says which it is:
 //!
-//! `code` — some lines of a file, and room for an answer:
+//! places: some lines of a file, and room for an answer:
 //! ```json
-//! { "rift": 1, "kind": "code",
+//! { "rift": 1,
 //!   "places": [ { "file": "src/parse.rs", "lines": [10, 12], "code": "…",
-//!                 "replace_with": null, "note": null } ] }
+//!                 "reviewed": false, "replace_with": null, "note": null } ] }
 //! ```
 //!
-//! `change` — a change somebody made, as a unified diff:
+//! a diff: a change somebody made, as a unified diff:
 //! ```json
-//! { "rift": 1, "kind": "change", "from": "Kiro", "space": "api",
-//!   "root": "/Users/x/api", "note": "fix the parser", "base": "HEAD",
-//!   "diff": "…", "diff_path": null }
+//! { "rift": 1, "from": "Kiro", "root": "/Users/x/api", "base": "HEAD",
+//!   "note": "fix the parser", "diff": "…" }
 //! ```
 use crate::err::{Code, Error, Result};
 use serde_json::Value;
@@ -65,20 +64,17 @@ pub fn read(name: &str, text: &str) -> Result<Message> {
         None => {
             return Err(bad(
                 "no \"rift\" in this message".into(),
-                "every rift message starts with \"rift\": 1 and a \"kind\"",
+                "every rift message starts with \"rift\": 1, then its \"places\" or its \"diff\"",
             ))
         }
     }
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("no \"kind\" in this message".into(), "\"code\" (some lines of a file) or \"change\" (a diff)"))?;
-    match kind {
-        "code" => {
-            let list = obj
-                .get("places")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad("a code message needs \"places\"".into(), "a list, each with a file, its lines and the code"))?;
+    let both = "\"places\" (some lines of a file) or \"diff\" (a change), not both";
+    match (obj.get("places"), obj.get("diff")) {
+        (Some(_), Some(_)) => Err(bad("this message has both \"places\" and a \"diff\"".into(), both)),
+        (Some(list), None) => {
+            let list = list
+                .as_array()
+                .ok_or_else(|| bad("\"places\" is a list".into(), "a list, each with a file, its lines and the code"))?;
             if list.is_empty() {
                 return Err(bad("\"places\" is empty".into(), "one place at least: a file and its lines"));
             }
@@ -88,13 +84,10 @@ pub fn read(name: &str, text: &str) -> Result<Message> {
             }
             Ok(Message::Code { places })
         }
-        "change" => {
-            let diff = obj.get("diff").and_then(Value::as_str).unwrap_or("").to_string();
+        (None, Some(diff)) => {
+            let diff = diff.as_str().unwrap_or("").to_string();
             if diff.trim().is_empty() {
-                return Err(bad(
-                    "a change message needs \"diff\"".into(),
-                    "a unified diff, as git writes one; \"diff_path\" names a file holding it",
-                ));
+                return Err(bad("this message's \"diff\" is empty".into(), "a unified diff, as git writes one"));
             }
             Ok(Message::Change {
                 from: obj.get("from").and_then(Value::as_str).map(str::to_string),
@@ -104,10 +97,7 @@ pub fn read(name: &str, text: &str) -> Result<Message> {
                 diff,
             })
         }
-        other => Err(bad(
-            format!("no such kind: {other}"),
-            "\"code\" (some lines of a file) or \"change\" (a diff)",
-        )),
+        (None, None) => Err(bad("this message has no \"places\" and no \"diff\"".into(), both)),
     }
 }
 
@@ -166,11 +156,10 @@ fn offset_of(text: &str, line: usize, column: usize) -> usize {
     text.chars().count().saturating_sub(1)
 }
 
-/// A `change` message for a diff somebody made.
+/// A message for a diff somebody made.
 pub fn change(from: &str, root: &str, note: Option<&str>, base: Option<&str>, diff: &str) -> Value {
     serde_json::json!({
         "rift": 1,
-        "kind": "change",
         "from": from,
         "root": root,
         "note": note,
@@ -189,7 +178,7 @@ mod tests {
 
     #[test]
     fn reads_a_code_message() {
-        let m = code(r#"{"rift":1,"kind":"code","places":[{"file":"src/a.rs","lines":[10,12],"code":"x","replace_with":"y","note":"why"}]}"#).unwrap();
+        let m = code(r#"{"rift":1,"places":[{"file":"src/a.rs","lines":[10,12],"code":"x","reviewed":true,"replace_with":"y","note":"why"}]}"#).unwrap();
         let Message::Code { places } = m else { panic!("not code") };
         assert_eq!(places.len(), 1);
         assert_eq!((places[0].first, places[0].last), (10, 12));
@@ -201,7 +190,7 @@ mod tests {
 
     #[test]
     fn reads_a_change_message() {
-        let m = code(r#"{"rift":1,"kind":"change","from":"Kiro","root":"/p","diff":"@@ -1 +1 @@\n-a\n+b\n"}"#).unwrap();
+        let m = code(r#"{"rift":1,"from":"Kiro","root":"/p","diff":"@@ -1 +1 @@\n-a\n+b\n"}"#).unwrap();
         let Message::Change { from, diff, .. } = m else { panic!("not a change") };
         assert_eq!(from.as_deref(), Some("Kiro"));
         assert!(diff.starts_with("@@"));
@@ -212,18 +201,19 @@ mod tests {
         let cases = [
             ("not json at all", "isn't JSON"),
             ("[]", "is a JSON object"),
-            (r#"{"kind":"code"}"#, "no \"rift\""),
-            (r#"{"rift":2,"kind":"code"}"#, "rift 2"),
-            (r#"{"rift":1}"#, "no \"kind\""),
-            (r#"{"rift":1,"kind":"sideways"}"#, "no such kind"),
-            (r#"{"rift":1,"kind":"code"}"#, "needs \"places\""),
-            (r#"{"rift":1,"kind":"code","places":[]}"#, "is empty"),
-            (r#"{"rift":1,"kind":"code","places":[{}]}"#, "no \"file\""),
-            (r#"{"rift":1,"kind":"code","places":[{"file":"a"}]}"#, "no \"lines\""),
-            (r#"{"rift":1,"kind":"code","places":[{"file":"a","lines":[0,1]}]}"#, "don't make sense"),
-            (r#"{"rift":1,"kind":"code","places":[{"file":"a","lines":[5,2]}]}"#, "don't make sense"),
-            (r#"{"rift":1,"kind":"code","places":[{"file":"a","lines":[1]}]}"#, "[first, last]"),
-            (r#"{"rift":1,"kind":"change","from":"x"}"#, "needs \"diff\""),
+            (r#"{"places":[]}"#, "no \"rift\""),
+            (r#"{"rift":2,"places":[]}"#, "rift 2"),
+            (r#"{"rift":1}"#, "no \"places\" and no \"diff\""),
+            (r#"{"rift":1,"from":"x"}"#, "no \"places\" and no \"diff\""),
+            (r#"{"rift":1,"places":[],"diff":"x"}"#, "both"),
+            (r#"{"rift":1,"places":{}}"#, "is a list"),
+            (r#"{"rift":1,"places":[]}"#, "is empty"),
+            (r#"{"rift":1,"places":[{}]}"#, "no \"file\""),
+            (r#"{"rift":1,"places":[{"file":"a"}]}"#, "no \"lines\""),
+            (r#"{"rift":1,"places":[{"file":"a","lines":[0,1]}]}"#, "don't make sense"),
+            (r#"{"rift":1,"places":[{"file":"a","lines":[5,2]}]}"#, "don't make sense"),
+            (r#"{"rift":1,"places":[{"file":"a","lines":[1]}]}"#, "[first, last]"),
+            (r#"{"rift":1,"from":"x","diff":" "}"#, "is empty"),
         ];
         for (text, want) in cases {
             let e = code(text).expect_err(text);
@@ -236,7 +226,7 @@ mod tests {
     #[test]
     fn a_path_may_not_lead_out_of_the_folder() {
         for path in ["/etc/passwd", "../outside.rs", "a/../../b.rs", ""] {
-            let text = format!(r#"{{"rift":1,"kind":"code","places":[{{"file":"{path}","lines":[1,1]}}]}}"#);
+            let text = format!(r#"{{"rift":1,"places":[{{"file":"{path}","lines":[1,1]}}]}}"#);
             let e = code(&text).expect_err(path);
             assert!(
                 e.message.contains("outside the folder") || e.message.contains("no \"file\""),
@@ -248,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_broken_place_is_underlined_where_it_went_wrong() {
-        let e = code("{\"rift\":1,\n\"kind\":\"code\",\n\"places\":[}").expect_err("bad json");
+        let e = code("{\"rift\":1,\n\"places\":\n[}").expect_err("bad json");
         assert!(e.span.is_some() && e.src.is_some());
     }
 }

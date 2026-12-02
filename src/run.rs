@@ -57,16 +57,36 @@ pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
     at(cmd, cwd)
 }
 
-/// Runs git with an index of Rift's own (GIT_INDEX_FILE), so the working
-/// tree can be read or a tree made without touching the repository's own
-/// index. The read flags stay in front: nothing optional is written.
-pub fn git_index<S: AsRef<OsStr>>(cwd: &Path, index: &Path, args: &[S]) -> Result<Out> {
+/// Runs git without the read flags, with INPUT on its stdin (hash-object
+/// --stdin, update-index --index-info).
+pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Result<Out> {
+    use std::io::Write;
+    use std::process::Stdio;
     let mut cmd = Command::new("git");
-    cmd.args(READ);
     cmd.args(args);
     cmd.current_dir(cwd);
-    cmd.env("GIT_INDEX_FILE", index);
-    at(cmd, cwd)
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::new(Code::NoGit, "git isn't installed, or isn't on PATH")
+                .help("Rift reads repositories by running git itself"))
+        }
+        Err(e) => return Err(Error::new(Code::GitFailed, format!("can't run git: {e}")).at(cwd.display().to_string())),
+    };
+    // Written from a thread of its own, so a big input can't fill the pipe
+    // while git is waiting to be read.
+    let mut stdin = child.stdin.take();
+    let data = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        if let Some(s) = stdin.as_mut() {
+            let _ = s.write_all(&data);
+        }
+        drop(stdin);
+    });
+    let o = child.wait_with_output().map_err(|e| Error::new(Code::GitFailed, format!("can't run git: {e}")))?;
+    let _ = writer.join();
+    Ok(Out { code: o.status.code().unwrap_or(-1), out: o.stdout, err: String::from_utf8_lossy(&o.stderr).into_owned() })
 }
 
 fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {

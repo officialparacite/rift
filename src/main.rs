@@ -5,25 +5,27 @@
 //! without a window. Run it in a terminal and it explains itself; run it from
 //! a program and it answers in JSON.
 //!
-//!     rift scan --root DIR [--root DIR...] [--source worktree|commit --rev REV]
+//!     rift scan --root DIR [--root DIR...] [--source diff|todo|show --rev REV]
 //!     rift diff --root DIR --path FILE [--source ...] [--context N] [--no-syntax]
+//!     rift stage --root DIR --path FILE [--lines +N,-N] [--unstage]
+//!     rift discard --root DIR --path FILE [--lines +N,-N]
+//!     rift undo --root DIR --undo FILE
 //!     rift check --message FILE
 //!     rift patch --root DIR (--message FILE | --patch FILE)
 //!     rift apply --root DIR --patch FILE [--only PATH] [--reverse] [--check]
 //!     rift propose --root DIR --patch FILE --from NAME [--note TEXT]
-//!     rift seen --root DIR [--path FILE...] [--set TREE | --clear]
 //!     rift show --root DIR --path FILE [--lines A-B] [--context N]
 //!     rift places --root DIR [--root DIR...] --text FILE
+//!     rift grep --root DIR [--root DIR...] --find TEXT
 //!     rift version
 mod diff;
 mod err;
 mod patch;
 mod proto;
+mod review;
 mod run;
 mod scan;
-mod seen;
 mod syntax;
-mod why;
 
 use err::{Code, Error, Result};
 use scan::{File, Repo, Source};
@@ -83,21 +85,18 @@ struct Flags {
     only: Vec<String>,
     reverse: bool,
     check: bool,
-    /// (show) just these lines, with --context around them.
-    lines: Option<(u32, u32)>,
+    /// (show) just these lines, A-B, with --context around them; (stage,
+    /// discard) the lines picked, +N added and -N removed.
+    lines: Option<String>,
     /// (places) the file holding the text to read places from.
     text: Option<String>,
-    /// (seen) every --path given, and what to put the record back to.
+    /// Every --path given (stage and discard take several).
     paths: Vec<String>,
-    set: Option<String>,
-    clear: bool,
-    /// (seen) list the rounds; (--source seen) how many rounds back.
-    list: bool,
-    back: u32,
-    /// (why) the line of code to find the edit of, and where Kiro's logs are.
-    line: Option<String>,
-    sessions: Option<String>,
-    /// (grep) the saved search to run.
+    /// (stage) take the review back: unstage.
+    unstage: bool,
+    /// (undo) the undo a stage, an unstage or a throw-away answered with.
+    undo: Option<String>,
+    /// (grep) the text to find in the lines the changes add.
     find: Option<String>,
 }
 
@@ -107,7 +106,7 @@ impl Flags {
             cmd: String::new(),
             roots: Vec::new(),
             path: None,
-            source: Source::Worktree,
+            source: Source::Diff,
             context: 3,
             syntax: true,
             words: true,
@@ -122,16 +121,12 @@ impl Flags {
             lines: None,
             text: None,
             paths: Vec::new(),
-            set: None,
-            clear: false,
-            list: false,
-            back: 0,
-            line: None,
-            sessions: None,
+            unstage: false,
+            undo: None,
             find: None,
         };
         let mut rev: Option<String> = None;
-        let mut kind = String::from("worktree");
+        let mut kind = String::from("diff");
         let mut i = 0usize;
         while i < args.len() {
             let a = args[i].as_str();
@@ -148,16 +143,9 @@ impl Flags {
                     f.paths.push(v.clone());
                     f.path = Some(v);
                 }
-                "--set" => f.set = Some(value("--set")?),
-                "--clear" => f.clear = true,
-                "--list" => f.list = true,
-                "--line" => f.line = Some(value("--line")?),
-                "--sessions" => f.sessions = Some(value("--sessions")?),
+                "--unstage" => f.unstage = true,
+                "--undo" => f.undo = Some(value("--undo")?),
                 "--find" => f.find = Some(value("--find")?),
-                "--back" => {
-                    let v = value("--back")?;
-                    f.back = v.parse().map_err(|_| Error::new(Code::BadArgs, format!("--back wants a number, not {v}")))?;
-                }
                 "--rev" => rev = Some(value("--rev")?),
                 "--source" => kind = value("--source")?,
                 "--context" => {
@@ -172,13 +160,7 @@ impl Flags {
                 "--note" => f.note = Some(value("--note")?),
                 "--only" => f.only.push(value("--only")?),
                 "--text" => f.text = Some(value("--text")?),
-                "--lines" => {
-                    let v = value("--lines")?;
-                    f.lines = Some(line_range(&v).ok_or_else(|| {
-                        Error::new(Code::BadArgs, format!("--lines wants FIRST-LAST or one line, not {v}"))
-                            .help("counting from 1: --lines 10-20, or --lines 12")
-                    })?);
-                }
+                "--lines" => f.lines = Some(value("--lines")?),
                 "--reverse" => f.reverse = true,
                 "--check" => f.check = true,
                 "--no-syntax" => f.syntax = false,
@@ -201,20 +183,28 @@ impl Flags {
             }
             i += 1;
         }
-        let back = f.back;
         f.source = match kind.as_str() {
-            "worktree" => Source::Worktree,
-            "commit" => Source::Commit(rev.unwrap_or_else(|| "HEAD".into())),
-            "seen" => Source::Seen(back),
+            "diff" => Source::Diff,
+            "todo" => Source::Todo,
+            "show" => Source::Show(rev.unwrap_or_else(|| "HEAD".into())),
             other => {
                 return Err(Error::new(Code::BadArgs, format!("no such source: {other}"))
-                    .help("worktree (everything since the last commit), seen (since you last looked) or commit"))
+                    .help("diff (everything not committed), todo (what's left to review: not staged) or show (one commit, --rev)"))
             }
         };
         if f.cmd.is_empty() {
             f.cmd = "help".into();
         }
         Ok(f)
+    }
+
+    /// (show) --lines as a range of lines.
+    fn range(&self) -> Result<Option<(u32, u32)>> {
+        let Some(v) = &self.lines else { return Ok(None) };
+        line_range(v).map(Some).ok_or_else(|| {
+            Error::new(Code::BadArgs, format!("--lines wants FIRST-LAST or one line, not {v}"))
+                .help("counting from 1: --lines 10-20, or --lines 12")
+        })
     }
 
     fn root(&self) -> Result<String> {
@@ -228,28 +218,36 @@ impl Flags {
 const HELP: &str = "\
 rift reads what changed in a folder and writes it as JSON.
 
+Reviewed is staged: what's in git's index is what you've reviewed.
+
   rift scan --root DIR [--root DIR...]     what changed, per folder
   rift diff --root DIR --path FILE         one file's diff, coloured
+  rift stage --root DIR --path FILE        reviewed: stage it (--lines for some
+                                           of its lines, --unstage to take it back)
+  rift discard --root DIR --path FILE      throw away what isn't reviewed yet
+                                           (--lines for some of its lines)
+  rift undo --root DIR --undo FILE         put back what a stage or a discard did
   rift check --message FILE                is this a rift message?
   rift patch --root DIR --message FILE     what that message would change
   rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
-  rift seen --root DIR [--path FILE...]    you reviewed these (all of them without --path)
-  rift why --root DIR --path FILE --line TEXT   which prompt made Kiro write it
-  rift grep --root DIR --find todo         a saved search over the added lines
-                                           (todo, print, panic, skip, lint)
+  rift grep --root DIR --find TEXT         the added lines that have TEXT
   rift show --root DIR --path FILE         a file as it is now
   rift places --root DIR --text FILE       the file:line places some text names
   rift version
 
 Options
-  --source worktree   everything since the last commit (the default)
-  --source seen       since you last looked (marked reviewed with rift seen)
-  --source commit --rev REV   one commit's own change
+  --source diff       everything not committed yet (the default)
+  --source todo       what's left to review: what isn't staged
+  --source show --rev REV   one commit's own change (HEAD the last one)
   --context N         lines of context around each change (3)
   --no-syntax         skip the colours
   --no-words          skip the marks on the words that changed
   --json              JSON even in a terminal
+  --lines +N,-N       (stage, discard) the lines: +N added, -N removed, A:B a
+                      run; as --source numbers them (todo: the index's)
+  --unstage           (stage) take the review back
+  --undo FILE         (undo) what stage or discard answered with
   --only PATH         (apply) only this file of the patch, or PATH@2 for just
                       that file's second change; repeat it
   --check             (apply) would it land? change nothing
@@ -257,12 +255,8 @@ Options
   --note TEXT         (propose) what the change is for
   --lines A-B         (show) just those lines, with --context around them
   --text FILE         (places) the text to read places from
-  --back N            (--source seen) N rounds of review before the last
-  --list              (seen) every round of review, the last first
-  --line TEXT         (why) the line of code to look for
-  --sessions DIR      (why) Kiro's session logs (~/.kiro/sessions)
-  --set TREE          (seen) put the reviewed state back to TREE
-  --clear             (seen) forget what was reviewed
+  --find TEXT         (grep) the text to look for: a capital letter in it makes
+                      it match case
 ";
 
 fn work(f: Flags) -> Result<Value> {
@@ -274,8 +268,9 @@ fn work(f: Flags) -> Result<Value> {
         "apply" => do_apply(&f),
         "propose" | "wrap" => do_propose(&f),
         "show" => do_show(&f),
-        "seen" => do_seen(&f),
-        "why" => do_why(&f),
+        "stage" => do_stage(&f),
+        "discard" => do_discard(&f),
+        "undo" => do_undo(&f),
         "grep" => do_grep(&f),
         "places" => do_places(&f),
         "version" => Ok(json!({ "rift": 1, "kind": "version", "version": VERSION })),
@@ -284,7 +279,7 @@ fn work(f: Flags) -> Result<Value> {
             Ok(json!({ "rift": 1, "kind": "help", "version": VERSION }))
         }
         other => Err(Error::new(Code::BadArgs, format!("no such command: {other}"))
-            .help("scan, diff, check, patch, apply, propose, seen, why, grep, show, places or version; rift --help explains them")),
+            .help("scan, diff, stage, discard, undo, check, patch, apply, propose, grep, show, places or version; rift --help explains them")),
     }
 }
 
@@ -340,9 +335,9 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         }));
     };
     let (files, commit) = match source {
-        Source::Worktree => (scan::worktree_files(&repo)?, None),
-        Source::Seen(back) => (seen::files(&repo, *back)?, None),
-        Source::Commit(rev) => {
+        Source::Diff => (scan::worktree_files(&repo)?, None),
+        Source::Todo => (scan::todo_files(&repo)?, None),
+        Source::Show(rev) => {
             let c = scan::commit_of(&repo, rev)?;
             (scan::commit_files(&repo, rev)?, Some(c))
         }
@@ -360,25 +355,6 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         "files": files.iter().map(file_json).collect::<Vec<_>>(),
         "add": add,
         "del": del,
-        // Whether you have marked anything reviewed here (since you last
-        // looked is since the last commit until you have), and since the
-        // last commit, which files changed after you looked (the rest you
-        // have reviewed as they are).
-        "seen": seen::tree(&repo),
-        // How many rounds of review the record has (H and L step through them).
-        "rounds": seen::rounds(&repo).len(),
-        // (--source seen) how many rounds back this repository compares
-        // with: fewer than asked when it has fewer reviews.
-        "back": match source {
-            Source::Seen(back) => Value::from(seen::back_here(&repo, *back)),
-            _ => Value::Null,
-        },
-        "unseen": match source {
-            Source::Worktree if seen::tree(&repo).is_some() => {
-                Value::from(seen::files(&repo, 0)?.into_iter().map(|f| f.path).collect::<Vec<_>>())
-            }
-            _ => Value::Null,
-        },
         "error": Value::Null,
     }))
 }
@@ -408,6 +384,9 @@ fn file_json(f: &File) -> Value {
         "untracked": f.untracked,
         "conflict": f.conflict,
         "staged": f.staged,
+        "todo": f.todo,
+        "changed": f.changed,
+        "reviewed": f.reviewed,
     })
 }
 
@@ -427,26 +406,14 @@ fn do_diff(f: &Flags) -> Result<Value> {
         Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
             .help("in a folder that isn't a repository, changes come in through Rift itself")
     })?;
-    let files = match &f.source {
-        Source::Worktree => scan::worktree_files(&repo)?,
-        Source::Seen(back) => seen::files(&repo, *back)?,
-        Source::Commit(rev) => {
-            // Asked about a commit that isn't there, say that, rather than
-            // passing git's own usage line on.
-            scan::commit_of(&repo, rev)?;
-            scan::commit_files(&repo, rev)?
-        }
-    };
-    let file = files
-        .iter()
-        .find(|x| x.path == path)
-        .ok_or_else(|| {
-            Error::new(Code::NoSuchFile, format!("nothing changed in {path}"))
-                .help("rift scan lists the files that did")
-                .at(repo.top.display().to_string())
-        })?
-        .clone();
+    let file = changed_file(&repo, &f.source, &path)?;
     let text = scan::file_diff(&repo, &f.source, &file, f.context)?;
+    // Since the last commit, each changed line says whether it's reviewed
+    // (staged); what's left to review isn't, by what it is; a commit is done.
+    let flags = match &f.source {
+        Source::Diff => Some(review::flags(&repo, &file)?),
+        _ => None,
+    };
     let hunks = diff::parse(&text);
     // The colours come from the file as a whole, not from the diff: a quote
     // or a comment that opened higher up decides what the lines below are.
@@ -470,7 +437,14 @@ fn do_diff(f: &Flags) -> Result<Value> {
             break;
         }
         let before = budget;
-        let lines = lines_json(h, f, old_spans.as_ref(), new_spans.as_ref(), &mut budget);
+        let mut lines = lines_json(h, f, old_spans.as_ref(), new_spans.as_ref(), &mut budget);
+        for (l, raw) in lines.iter_mut().zip(h.lines.iter()) {
+            l["reviewed"] = match (&f.source, &flags) {
+                (Source::Diff, Some(fl)) => fl.reviewed(raw.kind, raw.old, raw.new).map(Value::from).unwrap_or(Value::Null),
+                (Source::Todo, _) if raw.kind == '+' || raw.kind == '-' => Value::from(false),
+                _ => Value::Null,
+            };
+        }
         if lines.len() < h.lines.len() || (before == budget && !h.lines.is_empty()) {
             truncated = true;
         }
@@ -502,6 +476,31 @@ fn do_diff(f: &Flags) -> Result<Value> {
         "hunks": out_hunks,
         "error": Value::Null,
     }))
+}
+
+/// FILE as SOURCE has it among the changed files, or why it isn't one.
+fn changed_file(repo: &Repo, source: &Source, path: &str) -> Result<File> {
+    let files = match source {
+        Source::Diff => scan::worktree_files(repo)?,
+        Source::Todo => scan::todo_files(repo)?,
+        Source::Show(rev) => {
+            // Asked about a commit that isn't there, say that, rather than
+            // passing git's own usage line on.
+            scan::commit_of(repo, rev)?;
+            scan::commit_files(repo, rev)?
+        }
+    };
+    files.into_iter().find(|x| x.path == path).ok_or_else(|| {
+        Error::new(
+            Code::NoSuchFile,
+            match source {
+                Source::Todo => format!("nothing is left to review in {path}"),
+                _ => format!("nothing changed in {path}"),
+            },
+        )
+        .help("rift scan lists the files that did")
+        .at(repo.top.display().to_string())
+    })
 }
 
 /// One hunk's lines: which words changed inside each changed pair, the
@@ -872,7 +871,7 @@ fn do_show(f: &Flags) -> Result<Value> {
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let all = if binary { Vec::new() } else { patch::split(&text) };
     let total = all.len() as u32;
-    let (mut from, mut to) = match f.lines {
+    let (mut from, mut to) = match f.range()? {
         Some((a, b)) => {
             if a > total {
                 return Err(Error::new(Code::BadArgs, format!("{path} has {total} lines, so line {a} isn't there"))
@@ -1158,144 +1157,158 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------- seen
+// ---------------------------------------------------------------- reviewed is staged
 
-/// You reviewed these: the files as they are now become what "since you last
-/// looked" compares with (all of them, or each --path; a rename takes both
-/// of its names). `--set TREE` puts an earlier record back (Rift's undo),
-/// `--clear` forgets it. What it replaced comes back as `before`.
-fn do_seen(f: &Flags) -> Result<Value> {
+/// The repository FLAGS' --root is in, or why it has to be one.
+fn repo_of(f: &Flags, why: &str) -> Result<(Repo, std::path::PathBuf)> {
     let dir = run::folder(&f.root()?)?;
     let repo = scan::repo_at(&dir)?.ok_or_else(|| {
-        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
-            .help("since you last looked is kept by git, so the folder has to be in a repository")
+        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display())).help(why.to_string())
     })?;
-    if f.list {
-        let rounds = seen::rounds(&repo);
-        return Ok(json!({
-            "rift": 1,
-            "kind": "rounds",
-            "root": dir.display().to_string(),
-            "rounds": rounds.iter().enumerate().map(|(i, r)| json!({
-                "back": i, "tree": r.tree, "when": r.when, "what": r.what,
-            })).collect::<Vec<_>>(),
-            "error": Value::Null,
-        }));
+    Ok((repo, dir))
+}
+
+/// The files each --path names, as the source lists them.
+fn picked_files(f: &Flags, repo: &Repo) -> Result<Vec<File>> {
+    if f.paths.is_empty() {
+        return Err(Error::new(Code::BadArgs, "--path says which file").help("one --path per file; --lines with one of them"));
     }
-    let before = seen::tree(&repo);
-    let now = if f.clear {
-        seen::set(&repo, None, "forgot")?;
-        None
-    } else if let Some(t) = &f.set {
-        let ok = run::git(&repo.top, &["cat-file", "-t", t])?;
-        if !ok.ok() || ok.text().trim() != "tree" {
-            return Err(Error::new(Code::BadArgs, format!("{t} isn't a tree git has"))
-                .help("--set takes what rift seen answered as before"));
+    let mut out: Vec<File> = Vec::new();
+    for p in &f.paths {
+        inside(p)?;
+        let file = changed_file(repo, &f.source, p)?;
+        if !out.iter().any(|x| x.path == file.path) {
+            out.push(file);
         }
-        seen::set(&repo, Some(t), "put back")?;
-        Some(t.clone())
-    } else {
-        Some(seen::mark(&repo, &f.paths)?.1)
-    };
+    }
+    let picks = f.lines.as_deref().map(review::picks).transpose()?;
+    if picks.is_some() && out.len() != 1 {
+        return Err(Error::new(Code::BadArgs, "--lines is for one file at a time").help("one --path with it"));
+    }
+    Ok(out)
+}
+
+/// Reviewed: the files (or some lines of one, --lines) staged, or with
+/// --unstage the review taken back. What it replaced is kept, for `rift undo`.
+fn do_stage(f: &Flags) -> Result<Value> {
+    let (repo, dir) = repo_of(f, "reviewed is staged, so the folder has to be in a repository")?;
+    let files = picked_files(f, &repo)?;
+    let picks = f.lines.as_deref().map(review::picks).transpose()?;
+    let done = review::stage(&repo, &files, picks.as_deref(), &f.source, f.unstage)?;
     Ok(json!({
         "rift": 1,
-        "kind": "seen",
+        "kind": if f.unstage { "unstaged" } else { "staged" },
         "root": dir.display().to_string(),
-        "before": before,
-        "seen": now,
-        "paths": f.paths,
+        "files": done.files,
+        "undo": done.undo.map(|u| u.display().to_string()),
         "error": Value::Null,
     }))
 }
 
-// ---------------------------------------------------------------- why
-
-/// Which prompt made Kiro write this line: the newest edit in Kiro's session
-/// logs whose new text has it, the prompt that edit answered, and what Kiro
-/// said after. Found nothing is `found: false`, not an error.
-fn do_why(f: &Flags) -> Result<Value> {
-    let path = f.path.clone().ok_or_else(|| Error::new(Code::BadArgs, "--path says which file the line is in"))?;
-    inside(&path)?;
-    let line = f.line.clone().ok_or_else(|| Error::new(Code::BadArgs, "--line is the line of code to look for"))?;
-    let dir = run::folder(&f.root()?)?;
-    let (base, _) = base_of(&dir)?;
-    let sessions = match &f.sessions {
-        Some(s) => std::path::PathBuf::from(s),
-        None => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".kiro/sessions"),
-    };
-    let cut = |s: &str| s.chars().take(4000).collect::<String>();
-    Ok(match why::find(&sessions, &base.join(&path), &line)? {
-        Some(w) => json!({
-            "rift": 1, "kind": "why", "found": true, "when": w.when, "tool": w.tool,
-            "prompt": cut(&w.prompt), "said": cut(&w.said), "session": w.session, "title": w.title, "error": Value::Null,
-        }),
-        None => json!({ "rift": 1, "kind": "why", "found": false, "error": Value::Null }),
-    })
+/// What isn't reviewed yet, thrown away: the files' unstaged changes (a file
+/// nobody added goes), or some lines of one. Staged lines stay.
+fn do_discard(f: &Flags) -> Result<Value> {
+    let (repo, dir) = repo_of(f, "Rift throws away what git can bring back, so the folder has to be in a repository")?;
+    let files = picked_files(f, &repo)?;
+    let picks = f.lines.as_deref().map(review::picks).transpose()?;
+    let done = review::discard(&repo, &files, picks.as_deref(), &f.source)?;
+    Ok(json!({
+        "rift": 1,
+        "kind": "discarded",
+        "root": dir.display().to_string(),
+        "files": done.files,
+        "undo": done.undo.map(|u| u.display().to_string()),
+        "error": Value::Null,
+    }))
 }
 
-// ---------------------------------------------------------------- saved searches
+/// What a stage, an unstage or a throw-away did, put back.
+fn do_undo(f: &Flags) -> Result<Value> {
+    let (repo, dir) = repo_of(f, "an undo is for a repository's files and index")?;
+    let path = f.undo.clone().ok_or_else(|| Error::new(Code::BadArgs, "--undo names the undo to put back")
+        .help("what rift stage or rift discard answered with"))?;
+    let files = review::undo(&repo, std::path::Path::new(&path))?;
+    Ok(json!({ "rift": 1, "kind": "undone", "root": dir.display().to_string(), "files": files, "error": Value::Null }))
+}
 
-/// The searches Rift keeps for what agents leave in code, each a few plain
-/// strings (no patterns, so what matches is exactly what's listed).
-const SAVED: &[(&str, &str, &[&str])] = &[
-    ("todo", "TODO, FIXME and XXX", &["TODO", "FIXME", "XXX"]),
-    ("print", "debug prints", &["console.log(", "console.debug(", "print(", "println!(", "eprintln!(", "dbg!(", "System.out.println(", "fmt.Println("]),
-    ("panic", "unwrap, expect and panics", &[".unwrap()", ".expect(", "panic!(", "unreachable!(", "todo!("]),
-    ("skip", "skipped or only tests", &[".skip(", "xit(", "xdescribe(", "it.only(", "describe.only(", "test.only(", "@Ignore", "#[ignore]", "pytest.mark.skip", "@unittest.skip"]),
-    ("lint", "lints turned off", &["eslint-disable", "@ts-ignore", "@ts-expect-error", "#[allow(", "# noqa", "# type: ignore", "//nolint", "// nolint", "#pragma warning disable", "@SuppressWarnings"]),
-];
+// ---------------------------------------------------------------- grep
 
-/// The added lines of every changed file that have one of a saved search's
-/// strings (or --line's text), as places the panel opens: `--find todo`.
+/// Places found at most, so a search for "e" can't fill the window.
+const MAX_FOUND: usize = 1000;
+
+/// The lines the changes add (what the source compares) that have --find's
+/// text: as places the panel opens, each with its line as the note. Smart
+/// case, as ripgrep's: a capital letter in the text makes it match case.
 fn do_grep(f: &Flags) -> Result<Value> {
-    let (label, wants): (String, Vec<String>) = match (&f.find, &f.line) {
-        (Some(name), _) => {
-            let (_, label, list) = SAVED.iter().find(|(n, _, _)| n == name).ok_or_else(|| {
-                Error::new(Code::BadArgs, format!("no saved search called {name}"))
-                    .help(format!("one of: {}", SAVED.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")))
-            })?;
-            (label.to_string(), list.iter().map(|s| s.to_string()).collect())
-        }
-        (None, Some(text)) if !text.is_empty() => (format!("\u{201c}{text}\u{201d}"), vec![text.clone()]),
-        _ => return Err(Error::new(Code::BadArgs, "--find names a saved search, or --line is the text to look for")
-            .help(format!("saved: {}", SAVED.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")))),
-    };
+    let text = f.find.clone().filter(|t| !t.is_empty()).ok_or_else(|| {
+        Error::new(Code::BadArgs, "--find is the text to look for").help("in the lines the changes add: --find TODO")
+    })?;
     if f.roots.is_empty() {
         return Err(Error::new(Code::BadArgs, "--root says which folder to look in"));
     }
+    let exact = text.chars().any(char::is_uppercase);
+    let want = if exact { text.clone() } else { text.to_lowercase() };
+    let has = |line: &str| if exact { line.contains(&want) } else { line.to_lowercase().contains(&want) };
     let mut places = Vec::new();
-    for given in &f.roots {
+    let mut more = false;
+    'roots: for given in &f.roots {
         let dir = run::folder(given)?;
         let Some(repo) = scan::repo_at(&dir)? else { continue };
-        let files = match &f.source {
-            Source::Worktree => scan::worktree_files(&repo)?,
-            Source::Seen(back) => seen::files(&repo, *back)?,
-            Source::Commit(rev) => scan::commit_files(&repo, rev)?,
+        let mut args: Vec<String> = match &f.source {
+            Source::Diff => vec!["diff".into(), repo.base.clone(), "-M".into()],
+            Source::Todo => vec!["diff".into()],
+            Source::Show(rev) => vec!["show".into(), "--format=".into(), "-M".into(), rev.clone()],
         };
-        for file in files.iter().filter(|x| !x.binary && x.status != 'D') {
-            let Ok(text) = scan::file_diff(&repo, &f.source, file, 0) else { continue };
-            for h in diff::parse(&text) {
-                for l in h.lines.iter().filter(|l| l.kind == '+') {
-                    if wants.iter().any(|w| l.text.contains(w.as_str())) {
-                        let n = l.new.unwrap_or(0);
-                        places.push(json!({
-                            "root": dir.display().to_string(),
-                            "top": repo.top.display().to_string(),
-                            "file": file.path,
-                            "lines": [n, n],
-                            "note": l.text.trim().chars().take(200).collect::<String>(),
-                        }));
+        for a in ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"] {
+            args.push(a.into());
+        }
+        let out = run::need(run::git(&repo.top, &args)?, "git diff", &repo.top)?;
+        let mut found: Vec<(String, u32, String)> = Vec::new();
+        for (path, sides) in review::read(&out.out) {
+            for h in &sides.hunks {
+                for l in h.lines.iter().filter(|l| l.kind == b'+') {
+                    let line = String::from_utf8_lossy(&l.text);
+                    if has(&line) {
+                        found.push((path.clone(), l.new.unwrap_or(0), line.into_owned()));
                     }
                 }
             }
+        }
+        // A file nobody added yet: every line of it is added.
+        if !matches!(f.source, Source::Show(_)) {
+            for file in scan::worktree_files(&repo)?.iter().filter(|x| x.untracked && !x.binary) {
+                let Ok(bytes) = std::fs::read(repo.top.join(&file.path)) else { continue };
+                if bytes.len() > 4 << 20 || bytes.contains(&0) {
+                    continue;
+                }
+                for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+                    if has(line) {
+                        found.push((file.path.clone(), i as u32 + 1, line.to_string()));
+                    }
+                }
+            }
+        }
+        found.sort();
+        for (file, n, line) in found {
+            if places.len() >= MAX_FOUND {
+                more = true;
+                break 'roots;
+            }
+            places.push(json!({
+                "root": dir.display().to_string(),
+                "top": repo.top.display().to_string(),
+                "file": file,
+                "lines": [n, n],
+                "note": line.trim().chars().take(200).collect::<String>(),
+            }));
         }
     }
     Ok(json!({
         "rift": 1,
         "kind": "places",
-        "what": label,
-        "saved": SAVED.iter().map(|(n, l, _)| json!({ "name": n, "label": l })).collect::<Vec<_>>(),
+        "what": format!("\u{201c}{text}\u{201d}"),
         "places": places,
+        "more": more,
         "error": Value::Null,
     }))
 }

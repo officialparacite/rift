@@ -20,9 +20,11 @@ panel stays a panel.
 ```
 rift scan --root DIR [--root DIR...]     what changed, per folder
 rift diff --root DIR --path FILE         one file's diff, coloured
-rift seen --root DIR [--path FILE...]    you reviewed these: since you last looked starts here
-rift why --root DIR --path FILE --line T which prompt made Kiro write that line
-rift grep --root DIR --find todo         a saved search over the lines the changes add
+rift stage --root DIR --path FILE        reviewed: stage it (--lines +N,-N for some lines,
+                                         --unstage to take the review back)
+rift discard --root DIR --path FILE      throw away what isn't reviewed (--lines too)
+rift undo --root DIR --undo FILE         put back what a stage or a discard did
+rift grep --root DIR --find TEXT         the lines the changes add that have TEXT
 rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
 rift places --root DIR --text FILE       the file:line places some text names
 rift version
@@ -30,9 +32,9 @@ rift version
 
 | Option | What it does |
 |---|---|
-| `--source worktree` | everything since the last commit, staged or not (the default) |
-| `--source seen` | since you last looked: what changed after you marked it reviewed (`rift seen`) |
-| `--source commit --rev REV` | one commit's own change |
+| `--source diff` | everything not committed yet, staged or not (the default) |
+| `--source todo` | what's left to review: what isn't staged |
+| `--source show --rev REV` | one commit's own change |
 | `--context N` | lines of unchanged code around each change (3) |
 | `--no-syntax` | skip the colours |
 | `--no-words` | skip the marks on the words that changed |
@@ -47,8 +49,8 @@ itself (`rift apply` works there too, with `git apply` acting as `patch`).
 `scan` gives one entry per folder, in the order given: the folder as given
 (`given`) and its real path (`root`), the repository (name, branch, what's
 to push and pull), then every changed file with its letter (`A` added, `M`
-changed, `D` deleted, `R` renamed, `U` conflict) and how many lines it adds
-and removes.
+changed, `D` deleted, `R` renamed, `U` conflict), how many lines it adds
+and removes, and how much of it is reviewed (below).
 
 `diff` gives one file's hunks. Each line says whether it is context, removed
 or added, its number in the old and the new file, its text, and that text cut
@@ -71,40 +73,27 @@ Colours come from each version of the file as a whole, not from the diff's own
 lines, because a quote or a comment that opened higher up decides what the
 lines under it are.
 
-## Since you last looked
+## Reviewed is staged
 
-`rift seen` records the files as they are now as reviewed: all of a
-repository, or each `--path`. `--source seen` then shows only what changed
-after that, so an agent's second round of edits doesn't hide in its first.
-Each review is a round: `rift seen --list` lists them (the last first), and
-`--source seen --back N` compares with the one N rounds before the last (a
-repository with fewer rounds, with its first; `scan` says how far back each
-went as `back`).
-The record is one git tree in a ref of the worktree's own
-(`refs/worktree/rift/seen`): it moves only when you say so, `git log --all`
-doesn't list it, `git gc` keeps it, and the index and the files are never
-touched. `--set TREE` puts an earlier record back (what `rift seen` answered
-as `before`), `--clear` forgets it. New files over 8 MB aren't compared (git
-would keep a copy of each); since the last commit still lists them.
+What you've reviewed is what's staged in git's index. `rift stage` stages a
+file, or some of its lines (`--lines +12,-10:11`: added line 12, removed lines
+10 and 11), and `--unstage` takes the review back; lazygit, `git add -p` or
+anything else that stages counts too, so nothing of Rift's own is kept.
+`--source todo` shows what's left to review (`git diff`); `--source diff`
+shows everything not committed (`git diff HEAD`), and there every changed line
+says whether it's `reviewed`, every file how many of its `changed` lines are.
 
-## Why did the agent write this?
+`rift discard` throws away what isn't reviewed yet: a file's unstaged changes
+(a file nobody added goes), or some of its lines. Staged lines are never
+touched. Both answer with an `undo` file; `rift undo` puts back exactly what
+was there, once, and refuses when the file or its index entry changed since.
 
-`rift why --root DIR --path FILE --line TEXT` finds the edit that wrote that
-line in Kiro's session logs (`~/.kiro/sessions`, or `--sessions DIR`): the
-newest `str_replace`, `fs_write` or `fs_append` on that file whose new text
-has the line, the prompt it was answering, and what Kiro said after. The
-logs' format isn't documented and may change, so anything that can't be read
-is skipped, and finding nothing is `found: false`, not an error. Only the
-logs are read.
+## Searching what the changes add
 
-## Saved searches
-
-`rift grep --find NAME` looks through the lines the changes add (in the view
-`--source` names) for what agents tend to leave behind, and answers with
-places: `todo` (TODO, FIXME, XXX), `print` (debug prints), `panic` (unwrap,
-expect, panics), `skip` (skipped tests, or tests run alone) and `lint` (lints
-turned off). They are plain strings, not patterns, so what matches is exactly
-what's listed. `--line TEXT` looks for any text instead.
+`rift grep --find TEXT` looks through the lines the changes add (in the view
+`--source` names, new files included) and answers with places, each with its
+line as the note. Smart case, as ripgrep's: a capital letter in TEXT makes it
+match case.
 
 ## Messages, and making changes
 
@@ -130,7 +119,8 @@ run backwards, it is the undo.
 ## When it can't
 
 Every refusal carries a short code (`no_folder`, `not_a_repo`, `no_such_file`,
-`bad_args`, `git_failed`, `no_git`), a sentence, and often a line of help. In a
+`bad_args`, `git_failed`, `no_git`, `conflict`, `changed`), a sentence, and
+often a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs; anywhere else it
 comes back as JSON, so the panel can show it without reading prose.
 
@@ -144,7 +134,8 @@ python3 tests/e2e.py   the real binary on real repositories in a temp folder
 The end-to-end tests make repositories with git, change files, run `rift` and
 check the answers against what git says: every kind of change, a repository
 with no commit, a detached head, names with spaces, quotes and accents, CRLF
-files, a file with no newline at the end, a 400-file change, messages read and
+files, a file with no newline at the end, a 400-file change, staging and
+throwing away some lines or whole files (and undoing it), messages read and
 applied (and put back), code that moved or changed under you, and every way it
 can refuse.
 

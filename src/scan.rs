@@ -1,8 +1,11 @@
 //! What changed, and in which files.
 //!
-//! Two sources so far: the working tree (everything since the last commit,
-//! the way `hunk diff` shows it) and one commit (the way `hunk show` does).
-//! Both come straight out of git.
+//! Three sources, the panel's three views: everything not committed yet
+//! (`diff`: the last commit against the files, the way `git diff HEAD` and
+//! `hunk diff` show it), what's left to review (`todo`: the index against the
+//! files, `git diff`, since reviewed is staged), and one commit's own change
+//! (`show`, the way `git show` and `hunk show` do). All of it comes straight
+//! out of git.
 use crate::err::{Code, Error, Result};
 use crate::run::{git, need};
 use std::collections::HashMap;
@@ -38,8 +41,14 @@ pub struct File {
     /// Not in the repository yet, so all of it is new.
     pub untracked: bool,
     pub conflict: bool,
-    /// Some of its change is staged (in the index), not only in the file.
+    /// Some of its change is staged (in the index): reviewed.
     pub staged: bool,
+    /// Some of its change isn't staged yet: left to review.
+    pub todo: bool,
+    /// (diff and todo) the lines changed since the last commit, and how many
+    /// of those are reviewed; None for a binary file or a commit.
+    pub changed: Option<u32>,
+    pub reviewed: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,26 +63,25 @@ pub struct Commit {
 /// Which change Rift is looking at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// Everything since the last commit, staged or not.
-    Worktree,
+    /// Everything not committed yet, staged (reviewed) or not.
+    Diff,
+    /// What's left to review: the index against the files.
+    Todo,
     /// One commit's own change.
-    Commit(String),
-    /// Since you last looked: what changed after the files were last marked
-    /// reviewed (seen.rs), or that many rounds of review before.
-    Seen(u32),
+    Show(String),
 }
 
 impl Source {
     pub fn name(&self) -> &'static str {
         match self {
-            Source::Worktree => "worktree",
-            Source::Commit(_) => "commit",
-            Source::Seen(_) => "seen",
+            Source::Diff => "diff",
+            Source::Todo => "todo",
+            Source::Show(_) => "show",
         }
     }
     pub fn rev(&self) -> Option<&str> {
         match self {
-            Source::Commit(r) => Some(r),
+            Source::Show(r) => Some(r),
             _ => None,
         }
     }
@@ -155,9 +163,72 @@ fn head_line(field: &str, repo: &mut Repo) {
     }
 }
 
-/// Everything changed since the last commit: staged, unstaged and untracked,
-/// with the lines added and removed for each.
+/// Everything not committed yet: staged, unstaged and untracked, with the
+/// lines added and removed for each, and how many of them are reviewed.
 pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
+    let mut files = status_files(repo)?;
+    counts(repo, &mut files, &["diff", &repo.base, "-M", "--numstat", "-z"])?;
+    review_counts(repo, &mut files)?;
+    Ok(files)
+}
+
+/// What's left to review: the files with a change that isn't staged, with
+/// the lines that change adds and removes (and, as since the last commit,
+/// how much of each file is reviewed).
+pub fn todo_files(repo: &Repo) -> Result<Vec<File>> {
+    let mut files: Vec<File> = status_files(repo)?.into_iter().filter(|f| f.todo).collect();
+    // Left to review is the index against the files: no rename across them.
+    for f in &mut files {
+        f.old_path = None;
+        if f.status == 'R' {
+            f.status = 'M';
+        }
+    }
+    counts(repo, &mut files, &["diff", "--numstat", "-z"])?;
+    review_counts(repo, &mut files)?;
+    Ok(files)
+}
+
+/// How much of each file's change since the last commit is reviewed.
+fn review_counts(repo: &Repo, files: &mut [File]) -> Result<()> {
+    let all = crate::review::counts(repo, files)?;
+    for f in files.iter_mut() {
+        if let Some(&(changed, reviewed)) = all.get(&f.path) {
+            f.changed = Some(changed);
+            f.reviewed = Some(reviewed);
+        }
+    }
+    Ok(())
+}
+
+
+/// The counts git's numstat (ARGS) gives each of FILES; a file nobody added
+/// yet counts its own lines.
+fn counts(repo: &Repo, files: &mut [File], args: &[&str]) -> Result<()> {
+    let dir = &repo.top;
+    let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
+    let out = git(dir, args)?;
+    if out.ok() {
+        numstat(&out.text(), &mut stats);
+    }
+    for f in files.iter_mut() {
+        if let Some(&(add, del, binary)) = stats.get(&f.path) {
+            f.add = add;
+            f.del = del;
+            f.binary = binary;
+        }
+        if f.untracked {
+            let (add, binary) = new_file_lines(&dir.join(&f.path));
+            f.add = add;
+            f.binary = binary;
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(())
+}
+
+/// git's own list of what isn't committed, each file once.
+fn status_files(repo: &Repo) -> Result<Vec<File>> {
     let dir = &repo.top;
     // -uall lists the files in a new folder, not just the folder.
     let status = need(git(dir, &["status", "--porcelain=v2", "-z", "-uall"])?, "git status", dir)?;
@@ -182,11 +253,15 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 untracked: true,
                 conflict: false,
                 staged: false,
+                todo: true,
+                changed: None,
+                reviewed: None,
             });
             continue;
         }
         if let Some(rest) = field.strip_prefix("u ") {
-            let path = rest.splitn(9, ' ').nth(8).unwrap_or("").to_string();
+            // "u XY sub m1 m2 m3 mW h1 h2 h3 path": the path is the tenth.
+            let path = rest.splitn(10, ' ').nth(9).unwrap_or("").to_string();
             files.push(File {
                 path,
                 old_path: None,
@@ -197,6 +272,9 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 untracked: false,
                 conflict: true,
                 staged: false,
+                todo: true,
+                changed: None,
+                reviewed: None,
             });
             continue;
         }
@@ -214,6 +292,9 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 untracked: false,
                 conflict: false,
                 staged: !xy.starts_with('.'),
+                todo: !xy.ends_with('.'),
+                changed: None,
+                reviewed: None,
             });
             continue;
         }
@@ -234,29 +315,12 @@ pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
                 untracked: false,
                 conflict: false,
                 staged: !xy.starts_with('.'),
+                todo: !xy.ends_with('.'),
+                changed: None,
+                reviewed: None,
             });
         }
     }
-    // The counts. A repository with no commit has no HEAD to compare with,
-    // so its staged and unstaged changes are added up instead.
-    let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
-    let out = git(dir, &["diff", &repo.base, "--numstat", "-z"])?;
-    if out.ok() {
-        numstat(&out.text(), &mut stats);
-    }
-    for f in &mut files {
-        if let Some(&(add, del, binary)) = stats.get(&f.path) {
-            f.add = add;
-            f.del = del;
-            f.binary = binary;
-        }
-        if f.untracked {
-            let (add, binary) = new_file_lines(&dir.join(&f.path));
-            f.add = add;
-            f.binary = binary;
-        }
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
@@ -414,6 +478,9 @@ pub(crate) fn name_status(text: &str) -> Vec<File> {
             untracked: false,
             conflict: false,
             staged: false,
+            todo: false,
+            changed: None,
+            reviewed: None,
         });
     }
     files
@@ -424,45 +491,54 @@ pub(crate) fn name_status(text: &str) -> Vec<File> {
 pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Result<String> {
     let dir = &repo.top;
     let ctx = format!("-U{context}");
+    // A path is a path, whatever characters it has.
+    let lit = format!(":(literal){}", file.path);
+    let lit_old = file.old_path.as_ref().map(|o| format!(":(literal){o}"));
     match source {
-        Source::Worktree => {
+        Source::Diff | Source::Todo => {
             // An untracked file isn't in the repository at all, so git has
             // nothing to compare: its own text is the whole change.
             if file.untracked {
                 return Ok(added_whole(&dir.join(&file.path), &file.path));
             }
-            let mut args: Vec<&str> = vec![
-                "diff",
-                &repo.base,
-                &ctx,
+            let mut args: Vec<&str> = vec!["diff"];
+            if matches!(source, Source::Diff) {
+                args.extend([repo.base.as_str(), "-M"]);
+            }
+            args.extend([
+                ctx.as_str(),
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--",
-                &file.path,
-            ];
+                &lit,
+            ]);
             // A rename is one change across two paths: with only the new one
             // git would call it a new file.
-            if let Some(old) = &file.old_path {
+            if let (Source::Diff, Some(old)) = (source, &lit_old) {
                 args.push(old);
             }
             let out = need(git(dir, &args)?, "git diff", dir)?;
             Ok(out.text())
         }
-        Source::Seen(back) => crate::seen::file_diff(repo, file, context, *back),
-        Source::Commit(rev) => {
+        Source::Show(rev) => {
             let mut args: Vec<&str> = vec![
                 "show",
                 "--format=",
                 &ctx,
+                "-M",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 rev,
                 "--",
-                &file.path,
+                &lit,
             ];
-            if let Some(old) = &file.old_path {
+            if let Some(old) = &lit_old {
                 args.push(old);
             }
             let out = need(git(dir, &args)?, "git show", dir)?;
@@ -505,7 +581,7 @@ pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, O
     let dir = &repo.top;
     let old_path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
     match source {
-        Source::Worktree => {
+        Source::Diff => {
             let old = if repo.initial || file.untracked || file.status == 'A' {
                 None
             } else {
@@ -518,22 +594,17 @@ pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, O
             };
             (old, new)
         }
-        Source::Seen(back) => {
+        Source::Todo => {
+            let old = if file.untracked { None } else { show(repo, &format!(":{}", file.path)) };
             let new = if file.status == 'D' { None } else { std::fs::read(dir.join(&file.path)).ok().and_then(text_of) };
-            (crate::seen::old_text(repo, file, *back), new)
+            (old, new)
         }
-        Source::Commit(rev) => {
+        Source::Show(rev) => {
             let old = if file.status == 'A' { None } else { show(repo, &format!("{rev}^:{old_path}")) };
             let new = if file.status == 'D' { None } else { show(repo, &format!("{rev}:{}", file.path)) };
             (old, new)
         }
     }
-}
-
-/// A file's text as git has it (`REV:PATH`), or None when it isn't there or
-/// isn't text.
-pub(crate) fn show_text(repo: &Repo, what: &str) -> Option<String> {
-    show(repo, what)
 }
 
 fn show(repo: &Repo, what: &str) -> Option<String> {

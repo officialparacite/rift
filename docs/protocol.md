@@ -9,26 +9,24 @@ the message it was handed, and a plain diff you paste is taken as yours. The
 format is for the panel, for `rift propose`, and for a tool that wants to hand
 Rift a change on purpose.
 
-Every message starts the same way:
+Every message starts with `"rift": 1`, the version (a message from a newer
+Rift is refused by name, not misread), and carries either `places` (some
+lines of a file) or a `diff` (a change). That is how Rift tells them apart:
+there is no other field saying which.
+
+## Places: some lines of a file
+
+What a drag out of Rift carries: one place for each run of lines picked. The
+empty slots are where an answer goes, so an agent can see what to fill in
+without being told.
 
 ```json
-{ "rift": 1, "kind": "code" | "change" }
-```
-
-`rift` is the version. A message from a newer Rift is refused by name, not
-misread.
-
-## `code`: some lines of a file
-
-What a drag out of Rift carries. The empty slots are where an answer goes, so
-an agent can see what to fill in without being told.
-
-```json
-{ "rift": 1, "kind": "code",
+{ "rift": 1,
   "places": [
     { "file": "src/parse.rs",
       "lines": [10, 12],
       "code": "    let x = 1;\n    let y = 2;\n    done(x, y)",
+      "reviewed": false,
       "replace_with": null,
       "note": null }
   ] }
@@ -39,6 +37,7 @@ an agent can see what to fill in without being told.
 | `file` | the path inside the folder being reviewed (from the repository's top, as git writes it, when the folder is in one); never absolute, never with `..` in it |
 | `lines` | `[first, last]`, counting from 1, both included |
 | `code` | those lines, as they were when the message was made |
+| `reviewed` | whether you've reviewed those lines' change (it's staged in git): `true` when every changed line in them is; Rift writes it, and reading a message back ignores it |
 | `replace_with` | the code to put there instead, or `null` to ask nothing |
 | `note` | a line about those lines, or `null` |
 
@@ -61,12 +60,13 @@ into Rift, a message that only points opens its places, each where its code
 is now, with its note beside it. A message can mix the two: the answered
 places are the change, and the others' notes come with it.
 
-## `change`: a diff somebody made
+## A diff somebody made
 
-What `rift propose` writes, and what a tool hands Rift directly.
+What a drag of a changed file out of Rift carries, what `rift propose`
+writes, and what a tool hands Rift directly.
 
 ```json
-{ "rift": 1, "kind": "change",
+{ "rift": 1,
   "from": "Kiro",
   "root": "/Users/x/api",
   "note": "fix the parser",
@@ -108,7 +108,7 @@ takes one apart, so the panel can show it before anybody says yes, plus
 hands back what the message said about itself (`from`, `note`, `base`, and
 `notes`, one entry per place that carries a remark), so the panel can show
 who a change is from and what it is for above the diff. A bare patch has
-none of those, and says so with nulls. For a `code` message it also lists
+none of those, and says so with nulls. For a message with places it also lists
 `places`: each one's `lines` as the message has them, `at` (where its code is
 now, or `null`), and `state`: `here`, `moved` (found by its text), `changed`
 (not there any more), `twice` (no telling which), or `missing` (no such
@@ -128,15 +128,58 @@ apply nothing. `--check` changes nothing and only says whether it would land.
 ## When Rift says no
 
 Every refusal carries a code (`bad_message`, `apply_failed`, `not_a_repo`,
-`no_such_file`, `bad_args`), a sentence and usually a line of help. In a
+`no_such_file`, `bad_args`, `conflict`, `changed`), a sentence and usually a
+line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs, with the place in
 the message underlined; anywhere else it comes back as JSON:
 
 ```json
 { "rift": 1, "kind": "error", "code": "bad_message",
-  "message": "no \"kind\" in this message",
-  "help": "\"code\" (some lines of a file) or \"change\" (a diff)", "at": null }
+  "message": "this message has no \"places\" and no \"diff\"",
+  "help": "\"places\" (some lines of a file) or \"diff\" (a change), not both", "at": null }
 ```
+
+(Rift's own answers, like this one, say what they are with `kind`: only the
+messages that travel between you, an agent and Rift go without it.)
+
+## Reviewed is staged
+
+What you've reviewed is what's staged in git's index, so lazygit, `git add
+-p` or anything else that stages counts too, and nothing of Rift's own is
+kept. Three views:
+
+| `--source` | What it compares | Like |
+|---|---|---|
+| `diff` (the default) | everything not committed yet: the last commit against the files | `git diff HEAD` |
+| `todo` | what's left to review: the index against the files | `git diff` |
+| `show --rev REV` | one commit's own change | `git show REV` |
+
+`rift scan` gives each changed file `staged` (some of it is reviewed),
+`todo` (some isn't), and, outside a commit, `changed` and `reviewed`: the
+lines changed since the last commit and how many of those are staged.
+`rift diff --source diff` gives each changed line `reviewed`.
+
+```sh
+rift stage   --root DIR --path FILE [--path FILE...]   # reviewed: stage them whole
+rift stage   --root DIR --path FILE --lines +12,-10:11  # some lines: +N added, -N removed
+rift stage   --root DIR --path FILE --lines +12 --unstage   # take the review back
+rift discard --root DIR --path FILE [--lines ...]      # throw away what isn't reviewed
+rift undo    --root DIR --undo FILE                    # put back what one of those did
+```
+
+`--lines` numbers lines as the source shows them: an added line by the
+file's own number, a removed one by the last commit's (`--source todo`: by
+the index's). Lines already staged are left as they are, so staging a line
+twice changes nothing; every line of a file picked stages (or unstages, or
+throws away) the whole file. `rift discard` only ever touches what isn't
+staged: reviewed lines stay. Each answers with `undo`, a file in Rift's own
+folder; `rift undo` puts back exactly what was there, once, and refuses
+(`changed`) when the file or its index entry moved on since. A file in a
+merge conflict is refused (`conflict`): that's git's to settle.
+
+`rift grep --root DIR --find TEXT` lists the lines the changes add (in what
+the source compares, new files too) that have TEXT, as places: smart case,
+so a capital letter in TEXT makes it match case.
 
 ## Places in plain text
 

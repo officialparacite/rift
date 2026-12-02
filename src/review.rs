@@ -1,0 +1,1226 @@
+//! Reviewed is staged.
+//!
+//! What you've reviewed is what's in git's index: `m` stages the lines (or the
+//! file), `m` again unstages them, and lazygit, `git add -p` or anything else
+//! that stages counts as reviewed too. So nothing of Rift's own is kept: "what's
+//! left to review" is exactly `git diff` (the index against the files), and
+//! "everything not committed" is the last commit against the files, each changed
+//! line reviewed when the index already has it.
+//!
+//! Three diffs say it all, read with no context (`-U0`) so their hunks are
+//! exactly the changed lines:
+//!   C, the last commit against the files: what the panel shows;
+//!   A, the last commit against the index: what's reviewed;
+//!   B, the index against the files: what's left.
+//! A line C removes is reviewed when A removes it too; a line C adds is
+//! reviewed unless B adds it.
+//!
+//! Staging some lines writes the index's new text for that file as a blob and
+//! points the index at it (git hash-object, git update-index), so no patch can
+//! fail to apply. Throwing lines away writes the file the same way. Every
+//! change keeps what it replaced, so `rift undo` puts it back, and refuses
+//! when the file or the index moved on since.
+use crate::err::{Code, Error, Result};
+use crate::run::{git, git_input, git_write, need};
+use crate::scan::{File, Repo, Source};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------- reading -U0 diffs
+
+/// Lines of one side of a diff, as (first, count) runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ranges(pub Vec<(u32, u32)>);
+
+impl Ranges {
+    pub fn has(&self, n: u32) -> bool {
+        self.0.iter().any(|&(a, c)| n >= a && n < a + c)
+    }
+    pub fn len(&self) -> u32 {
+        self.0.iter().map(|&(_, c)| c).sum()
+    }
+    /// How many lines are in both.
+    pub fn overlap(&self, other: &Ranges) -> u32 {
+        let mut n = 0;
+        for &(a, c) in &self.0 {
+            for &(b, d) in &other.0 {
+                let lo = a.max(b);
+                let hi = (a + c).min(b + d);
+                if hi > lo {
+                    n += hi - lo;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// One line of a hunk, its text as bytes (a file that isn't UTF-8, or has
+/// CRLF line ends, keeps them exactly).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawLine {
+    pub kind: u8,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: Vec<u8>,
+    /// Followed by git's "\ No newline at end of file".
+    pub last: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raw {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<RawLine>,
+}
+
+/// One file of a diff: its hunks, and the lines it removes and adds.
+#[derive(Debug, Clone, Default)]
+pub struct Sides {
+    pub del: Ranges,
+    pub add: Ranges,
+    pub hunks: Vec<Raw>,
+}
+
+/// A diff git wrote with `--src-prefix=a/ --dst-prefix=b/`, by file (the new
+/// path, or the old one for a file the diff deletes). A hunk's lines run as
+/// far as its counts say, so a removed line that reads `-- x` is a line, not
+/// the next file's header.
+pub fn read(diff: &[u8]) -> HashMap<String, Sides> {
+    let mut out: HashMap<String, Sides> = HashMap::new();
+    let mut old_path: Option<String> = None;
+    let mut path: Option<String> = None;
+    let (mut ro, mut rn) = (0u32, 0u32);
+    let (mut o, mut n) = (0u32, 0u32);
+    let mut lines = diff.split(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        if ro > 0 || rn > 0 {
+            let Some(&kind) = line.first() else { ro = 0; rn = 0; continue };
+            let Some(key) = path.clone() else { ro = 0; rn = 0; continue };
+            let text = line[1..].to_vec();
+            let side = out.entry(key).or_default();
+            let h = side.hunks.last_mut().expect("a hunk is open");
+            match kind {
+                b'-' if ro > 0 => {
+                    h.lines.push(RawLine { kind, old: Some(o), new: None, text, last: false });
+                    o += 1;
+                    ro -= 1;
+                }
+                b'+' if rn > 0 => {
+                    h.lines.push(RawLine { kind, old: None, new: Some(n), text, last: false });
+                    n += 1;
+                    rn -= 1;
+                }
+                b' ' if ro > 0 && rn > 0 => {
+                    h.lines.push(RawLine { kind, old: Some(o), new: Some(n), text, last: false });
+                    o += 1;
+                    n += 1;
+                    ro -= 1;
+                    rn -= 1;
+                }
+                b'\\' => {
+                    if let Some(l) = h.lines.last_mut() {
+                        l.last = true;
+                    }
+                }
+                _ => {
+                    ro = 0;
+                    rn = 0;
+                }
+            }
+            // The note on the hunk's last line comes after its counts ran out.
+            if ro == 0 && rn == 0 && lines.peek().is_some_and(|l| l.first() == Some(&b'\\')) {
+                lines.next();
+                if let Some(l) = h.lines.last_mut() {
+                    l.last = true;
+                }
+            }
+            continue;
+        }
+        if line.starts_with(b"diff --git ") {
+            old_path = None;
+            path = None;
+        } else if let Some(p) = line.strip_prefix(b"--- ") {
+            old_path = side_path(p, b"a/");
+        } else if let Some(p) = line.strip_prefix(b"+++ ") {
+            path = side_path(p, b"b/").or_else(|| old_path.clone());
+        } else if line.starts_with(b"@@") {
+            let Some(head) = std::str::from_utf8(line).ok().and_then(crate::diff::head) else { continue };
+            let Some(key) = path.clone().or_else(|| old_path.clone()) else { continue };
+            path = Some(key.clone());
+            let side = out.entry(key).or_default();
+            if head.old_lines > 0 {
+                side.del.0.push((head.old_start, head.old_lines));
+            }
+            if head.new_lines > 0 {
+                side.add.0.push((head.new_start, head.new_lines));
+            }
+            side.hunks.push(Raw {
+                old_start: head.old_start,
+                old_lines: head.old_lines,
+                new_start: head.new_start,
+                new_lines: head.new_lines,
+                lines: Vec::new(),
+            });
+            (ro, rn, o, n) = (head.old_lines, head.new_lines, head.old_start, head.new_start);
+        }
+    }
+    out
+}
+
+/// The path on a `---`/`+++` line, without its prefix; None for /dev/null.
+/// git quotes a path with odd characters in it ("a/sp\303\251").
+fn side_path(raw: &[u8], prefix: &[u8]) -> Option<String> {
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let raw = match raw.iter().position(|&b| b == b'\t') {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    if raw == b"/dev/null" {
+        return None;
+    }
+    let bytes = if raw.first() == Some(&b'"') { unquote(raw) } else { raw.to_vec() };
+    let bytes = bytes.strip_prefix(prefix).map(<[u8]>::to_vec).unwrap_or(bytes);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// git's C-style quoting taken off: \t \n \" \\ and octal \303.
+pub fn unquote(raw: &[u8]) -> Vec<u8> {
+    let inner = raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")).unwrap_or(raw);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        let b = inner[i];
+        if b != b'\\' || i + 1 >= inner.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let c = inner[i + 1];
+        match c {
+            b'0'..=b'7' => {
+                let mut v: u32 = 0;
+                let mut k = 0;
+                while k < 3 && i + 1 + k < inner.len() && (b'0'..=b'7').contains(&inner[i + 1 + k]) {
+                    v = v * 8 + (inner[i + 1 + k] - b'0') as u32;
+                    k += 1;
+                }
+                out.push(v as u8);
+                i += 1 + k;
+            }
+            _ => {
+                out.push(match c {
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    b'a' => 7,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'v' => 11,
+                    other => other,
+                });
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+/// Where old line N (one the diff keeps) is in the new version.
+pub fn old_to_new(hunks: &[Raw], n: u32) -> u32 {
+    let mut by: i64 = 0;
+    for h in hunks {
+        if n >= h.old_start + h.old_lines {
+            by += h.new_lines as i64 - h.old_lines as i64;
+        }
+    }
+    (n as i64 + by).max(1) as u32
+}
+
+/// Where new line N (one the diff keeps) was in the old version.
+pub fn new_to_old(hunks: &[Raw], n: u32) -> u32 {
+    let mut by: i64 = 0;
+    for h in hunks {
+        if n >= h.new_start + h.new_lines {
+            by += h.new_lines as i64 - h.old_lines as i64;
+        }
+    }
+    (n as i64 - by).max(1) as u32
+}
+
+// ---------------------------------------------------------------- what's reviewed
+
+const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"];
+
+fn diff_of(repo: &Repo, which: &str, paths: &[&str]) -> Result<Vec<u8>> {
+    let mut args: Vec<&str> = vec!["diff"];
+    match which {
+        "C" => args.extend(["-M", repo.base.as_str()]),
+        "A" => args.extend(["--cached", "-M", repo.base.as_str()]),
+        _ => {}
+    }
+    args.extend(DIFF);
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend(paths.iter().copied());
+    }
+    Ok(need(git(&repo.top, &args)?, "git diff", &repo.top)?.out)
+}
+
+fn literal(p: &str) -> String {
+    format!(":(literal){p}")
+}
+
+/// For every changed file: how many lines changed since the last commit, and
+/// how many of those are reviewed (staged). A file nobody added yet has
+/// none reviewed; a binary one has no lines (None).
+pub fn counts(repo: &Repo, files: &[File]) -> Result<HashMap<String, (u32, u32)>> {
+    let c = read(&diff_of(repo, "C", &[])?);
+    let a = read(&diff_of(repo, "A", &[])?);
+    let b = read(&diff_of(repo, "B", &[])?);
+    let none = Sides::default();
+    let mut out = HashMap::new();
+    for f in files {
+        if f.binary {
+            continue;
+        }
+        if f.untracked {
+            out.insert(f.path.clone(), (f.add, 0));
+            continue;
+        }
+        let cs = c.get(&f.path).unwrap_or(&none);
+        let a_del = &a.get(&f.path).unwrap_or(&none).del;
+        let b_add = &b.get(&f.path).unwrap_or(&none).add;
+        let changed = cs.del.len() + cs.add.len();
+        let reviewed = cs.del.overlap(a_del) + cs.add.len() - cs.add.overlap(b_add);
+        out.insert(f.path.clone(), (changed, reviewed));
+    }
+    Ok(out)
+}
+
+/// For one file's lines since the last commit: the removed ones the index
+/// removes too, and the added ones the index doesn't have yet.
+pub struct Flags {
+    pub a_del: Ranges,
+    pub b_add: Ranges,
+    pub untracked: bool,
+}
+
+impl Flags {
+    /// Whether a line of the diff since the last commit is reviewed.
+    pub fn reviewed(&self, kind: char, old: Option<u32>, new: Option<u32>) -> Option<bool> {
+        match kind {
+            '-' => Some(!self.untracked && old.is_some_and(|n| self.a_del.has(n))),
+            '+' => Some(!self.untracked && new.is_some_and(|n| !self.b_add.has(n))),
+            _ => None,
+        }
+    }
+}
+
+pub fn flags(repo: &Repo, file: &File) -> Result<Flags> {
+    if file.untracked {
+        return Ok(Flags { a_del: Ranges::default(), b_add: Ranges::default(), untracked: true });
+    }
+    let mut paths = vec![literal(&file.path)];
+    if let Some(old) = &file.old_path {
+        paths.push(literal(old));
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let a = read(&diff_of(repo, "A", &refs)?);
+    let b = read(&diff_of(repo, "B", &refs[..1])?);
+    Ok(Flags {
+        a_del: a.get(&file.path).map(|s| s.del.clone()).unwrap_or_default(),
+        b_add: b.get(&file.path).map(|s| s.add.clone()).unwrap_or_default(),
+        untracked: false,
+    })
+}
+
+// ---------------------------------------------------------------- picking lines
+
+/// A line picked in the panel: one the diff removes (its old number) or one
+/// it adds (its new number).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pick {
+    Old(u32),
+    New(u32),
+}
+
+/// "+10,+11,-4" or with runs, "+10:12,-4:6".
+pub fn picks(spec: &str) -> Result<Vec<Pick>> {
+    let bad = || {
+        Error::new(Code::BadArgs, format!("--lines wants +N (an added line) and -N (a removed one), not {spec}"))
+            .help("comma between them, A:B for a run: --lines +10:12,-4")
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (sign, rest) = part.split_at(1);
+        let (a, b) = match rest.split_once(':') {
+            Some((a, b)) => (a.parse::<u32>().map_err(|_| bad())?, b.parse::<u32>().map_err(|_| bad())?),
+            None => {
+                let n = rest.parse::<u32>().map_err(|_| bad())?;
+                (n, n)
+            }
+        };
+        if a == 0 || b < a || b - a > 1_000_000 {
+            return Err(bad());
+        }
+        for n in a..=b {
+            out.push(match sign {
+                "+" => Pick::New(n),
+                "-" => Pick::Old(n),
+                _ => return Err(bad()),
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
+/// Which lines of HUNKS the picks are: (hunk, line) places.
+type Chosen = std::collections::HashSet<(usize, usize)>;
+
+fn choose(hunks: &[Raw], want: impl Fn(&RawLine) -> bool) -> Chosen {
+    let mut out = Chosen::new();
+    for (hi, h) in hunks.iter().enumerate() {
+        for (li, l) in h.lines.iter().enumerate() {
+            if (l.kind == b'-' || l.kind == b'+') && want(l) {
+                out.insert((hi, li));
+            }
+        }
+    }
+    out
+}
+
+fn every(hunks: &[Raw]) -> usize {
+    hunks.iter().map(|h| h.lines.iter().filter(|l| l.kind == b'-' || l.kind == b'+').count()).sum()
+}
+
+// ---------------------------------------------------------------- text, rebuilt
+
+/// A file's text as lines, and whether its last line ends with a newline.
+pub fn lines_of(bytes: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    if bytes.is_empty() {
+        return (Vec::new(), true);
+    }
+    let ends = bytes.ends_with(b"\n");
+    let body = if ends { &bytes[..bytes.len() - 1] } else { bytes };
+    (body.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect(), ends)
+}
+
+fn join(lines: Vec<(Vec<u8>, bool)>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = lines.len();
+    for (i, (text, nl)) in lines.into_iter().enumerate() {
+        out.extend_from_slice(&text);
+        // A line in the middle always ends; the last one as its own does.
+        if i + 1 < n || nl {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// The old side with the CHOSEN changes made: what staging those lines leaves
+/// in the index (OLD the index's text, HUNKS the index against the file).
+pub fn forward(old: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
+    let (base, ends) = lines_of(old);
+    let total = base.len() as u32;
+    let line = |n: u32| -> (Vec<u8>, bool) { (base[(n - 1) as usize].clone(), n < total || ends) };
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut at = 1u32;
+    for (hi, h) in hunks.iter().enumerate() {
+        while at < h.old_start && at <= total {
+            out.push(line(at));
+            at += 1;
+        }
+        for (li, l) in h.lines.iter().enumerate() {
+            let picked = chosen.contains(&(hi, li));
+            match l.kind {
+                b' ' => {
+                    out.push(line(at));
+                    at += 1;
+                }
+                b'-' => {
+                    if !picked {
+                        out.push(line(at));
+                    }
+                    at += 1;
+                }
+                b'+' if picked => out.push((l.text.clone(), !l.last)),
+                _ => {}
+            }
+        }
+    }
+    while at <= total {
+        out.push(line(at));
+        at += 1;
+    }
+    join(out)
+}
+
+/// The new side with the CHOSEN changes taken back out: what unstaging those
+/// lines leaves in the index (NEW the index, HUNKS the last commit against
+/// it), or what throwing them away leaves in the file (NEW the file, HUNKS the
+/// index against it).
+pub fn revert(new: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
+    let (base, ends) = lines_of(new);
+    let total = base.len() as u32;
+    let line = |n: u32| -> (Vec<u8>, bool) { (base[(n - 1) as usize].clone(), n < total || ends) };
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut at = 1u32;
+    for (hi, h) in hunks.iter().enumerate() {
+        while at < h.new_start && at <= total {
+            out.push(line(at));
+            at += 1;
+        }
+        for (li, l) in h.lines.iter().enumerate() {
+            let picked = chosen.contains(&(hi, li));
+            match l.kind {
+                b' ' => {
+                    out.push(line(at));
+                    at += 1;
+                }
+                b'+' => {
+                    if !picked {
+                        out.push(line(at));
+                    }
+                    at += 1;
+                }
+                b'-' if picked => out.push((l.text.clone(), !l.last)),
+                _ => {}
+            }
+        }
+    }
+    while at <= total {
+        out.push(line(at));
+        at += 1;
+    }
+    join(out)
+}
+
+// ---------------------------------------------------------------- what the index and the files hold
+
+/// A file's entry in the index: "mode oid", or None when the index hasn't it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    path: String,
+    line: Option<String>,
+    /// Added with `git add -N` (intent to add): there, but empty.
+    ita: bool,
+}
+
+fn entries(repo: &Repo, paths: &[String]) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let ls = need(git(&repo.top, &["ls-files", "-s", "-z", "--", &literal(p)])?, "git ls-files", &repo.top)?;
+        let text = ls.text();
+        let mut line = None;
+        for rec in text.split('\0').filter(|r| !r.is_empty()) {
+            let (head, name) = rec.split_once('\t').unwrap_or((rec, ""));
+            if name != p {
+                continue;
+            }
+            let mut parts = head.split(' ');
+            let (mode, oid, stage) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("0"));
+            if stage != "0" {
+                return Err(Error::new(Code::Conflict, format!("{p} is in a merge conflict"))
+                    .help("settle it with git first (lazygit, ^b g); Rift leaves conflicts to git")
+                    .at(repo.top.display().to_string()));
+            }
+            line = Some(format!("{mode} {oid}"));
+        }
+        let st = git(&repo.top, &["status", "--porcelain=v2", "-z", "-uno", "--", &literal(p)])?;
+        let ita = st.text().split('\0').any(|r| r.starts_with("1 .A ") && r.ends_with(&format!(" {p}")));
+        out.push(Entry { path: p.clone(), line, ita });
+    }
+    Ok(out)
+}
+
+/// What a file holds now: its bytes (or a link's target), its mode; None
+/// when there's no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    bytes: Vec<u8>,
+    mode: u32,
+    link: bool,
+}
+
+fn held(path: &Path) -> Result<Option<Held>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(crate::err::io(&format!("can't read {}", path.display()), e)),
+    };
+    if meta.file_type().is_symlink() {
+        let to = std::fs::read_link(path).map_err(|e| crate::err::io(&format!("can't read {}", path.display()), e))?;
+        return Ok(Some(Held { bytes: to.as_os_str().as_encoded_bytes().to_vec(), mode: 0, link: true }));
+    }
+    if meta.is_dir() {
+        return Err(Error::new(Code::NoSuchFile, format!("{} is a folder", path.display())));
+    }
+    let bytes = std::fs::read(path).map_err(|e| crate::err::io(&format!("can't read {}", path.display()), e))?;
+    Ok(Some(Held { bytes, mode: mode_of(&meta), link: false }))
+}
+
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+#[cfg(not(unix))]
+fn mode_of(_meta: &std::fs::Metadata) -> u32 {
+    0o644
+}
+
+/// Puts H back at PATH (None: no file there), through a file beside it and a
+/// rename, so it is never half written.
+fn put(path: &Path, h: Option<&Held>) -> Result<()> {
+    let gone = || match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::remove_file(path).map_err(|e| crate::err::io(&format!("can't remove {}", path.display()), e)),
+        Err(_) => Ok(()),
+    };
+    let Some(h) = h else { return gone() };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| crate::err::io(&format!("can't make {}", dir.display()), e))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.rift-{}",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    if h.link {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&h.bytes), &tmp)
+                .map_err(|e| crate::err::io(&format!("can't write {}", path.display()), e))?;
+        }
+    } else {
+        std::fs::write(&tmp, &h.bytes).map_err(|e| crate::err::io(&format!("can't write {}", path.display()), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(h.mode))
+                .map_err(|e| crate::err::io(&format!("can't write {}", path.display()), e))?;
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        crate::err::io(&format!("can't write {}", path.display()), e)
+    })
+}
+
+fn index_text(repo: &Repo, path: &str) -> Result<Vec<u8>> {
+    let out = git(&repo.top, &["cat-file", "blob", &format!(":{path}")])?;
+    Ok(if out.ok() { out.out } else { Vec::new() })
+}
+
+fn head_mode(repo: &Repo, path: &str) -> Option<String> {
+    if repo.initial {
+        return None;
+    }
+    let out = git(&repo.top, &["ls-tree", "-z", &repo.base, "--", &literal(path)]).ok()?;
+    let text = out.text();
+    text.split('\0').find(|r| !r.is_empty()).and_then(|r| r.split(' ').next()).map(str::to_string)
+}
+
+fn binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&b| b == 0)
+}
+
+/// Writes BYTES as a blob and points the index's PATH at it.
+fn set_index(repo: &Repo, path: &str, bytes: &[u8], mode: &str) -> Result<()> {
+    let oid = need(git_input(&repo.top, &["hash-object", "-w", "--stdin", "--no-filters"], bytes)?, "git hash-object", &repo.top)?;
+    let oid = oid.text().trim().to_string();
+    need(
+        git_write(&repo.top, &["update-index", "--add", "--cacheinfo", &format!("{mode},{oid},{path}")])?,
+        "git update-index",
+        &repo.top,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- undo
+
+/// What a change of Rift's replaced, and what it left, kept in Rift's own
+/// folder in /tmp (which a restart is allowed to forget).
+struct Undo {
+    before: Vec<Entry>,
+    after: Vec<Entry>,
+    files_before: Vec<(String, Option<Held>)>,
+    files_after: Vec<(String, Option<Held>)>,
+}
+
+fn keep(repo: &Repo, what: &str, u: &Undo) -> Result<PathBuf> {
+    let dir = crate::patch::keep_dir()?;
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0)
+    );
+    let mut blobs = 0usize;
+    let mut save = |h: &Option<Held>| -> Result<Value> {
+        let Some(h) = h else { return Ok(Value::Null) };
+        blobs += 1;
+        let file = dir.join(format!("undo-{stamp}-{blobs}.bin"));
+        std::fs::write(&file, &h.bytes).map_err(|e| crate::err::io("can't write the undo", e))?;
+        Ok(json!({ "file": file.display().to_string(), "mode": h.mode, "link": h.link }))
+    };
+    let ent = |e: &Entry| json!({ "path": e.path, "entry": e.line, "ita": e.ita });
+    let mut files = Vec::new();
+    for ((path, b), (_, a)) in u.files_before.iter().zip(u.files_after.iter()) {
+        files.push(json!({ "path": path, "before": save(b)?, "after": save(a)? }));
+    }
+    let manifest = json!({
+        "rift": 1,
+        "what": what,
+        "top": repo.top.display().to_string(),
+        "index": u.before.iter().zip(u.after.iter()).map(|(b, a)| json!({ "before": ent(b), "after": ent(a) })).collect::<Vec<_>>(),
+        "files": files,
+    });
+    let path = dir.join(format!("undo-{stamp}.json"));
+    std::fs::write(&path, serde_json::to_string(&manifest).unwrap_or_default())
+        .map_err(|e| crate::err::io("can't write the undo", e))?;
+    Ok(path)
+}
+
+fn entry_of(v: &Value) -> Entry {
+    Entry {
+        path: v["path"].as_str().unwrap_or("").to_string(),
+        line: v["entry"].as_str().map(str::to_string),
+        ita: v["ita"].as_bool().unwrap_or(false),
+    }
+}
+
+fn held_of(v: &Value) -> Result<Option<Held>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let file = v["file"].as_str().unwrap_or("");
+    let bytes = std::fs::read(file).map_err(|e| crate::err::io("can't read the undo", e))?;
+    Ok(Some(Held { bytes, mode: v["mode"].as_u64().unwrap_or(0o644) as u32, link: v["link"].as_bool().unwrap_or(false) }))
+}
+
+/// Takes PATHS out of the index, whatever their entries hold (git rm
+/// --cached would refuse an entry that differs from both the file and the
+/// last commit). A path the index hasn't is no matter.
+fn drop_index(repo: &Repo, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    need(git_input(&repo.top, &["update-index", "--force-remove", "-z", "--stdin"], &input)?, "git update-index", &repo.top)?;
+    Ok(())
+}
+
+/// Puts the index entries back as ENTRIES had them.
+fn restore_index(repo: &Repo, list: &[Entry]) -> Result<()> {
+    let gone: Vec<String> = list.iter().filter(|e| e.line.is_none() || e.ita).map(|e| e.path.clone()).collect();
+    drop_index(repo, &gone)?;
+    let mut info = Vec::new();
+    for e in list.iter().filter(|e| e.line.is_some() && !e.ita) {
+        info.extend_from_slice(format!("{} 0\t{}", e.line.as_deref().unwrap_or(""), e.path).as_bytes());
+        info.push(0);
+    }
+    if !info.is_empty() {
+        need(git_input(&repo.top, &["update-index", "-z", "--index-info"], &info)?, "git update-index", &repo.top)?;
+    }
+    let ita: Vec<String> = list.iter().filter(|e| e.ita).map(|e| literal(&e.path)).collect();
+    if !ita.is_empty() {
+        let mut args = vec!["add".to_string(), "-N".into(), "--".into()];
+        args.extend(ita);
+        need(git_write(&repo.top, &args)?, "git add -N", &repo.top)?;
+    }
+    Ok(())
+}
+
+/// `rift undo`: what a stage, an unstage or a throw-away replaced, put back,
+/// unless the file or its index entry changed since (then nothing is
+/// touched, and it says which).
+pub fn undo(repo: &Repo, manifest: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {}: {e}", manifest.display())))?;
+    let m: Value = serde_json::from_str(&text).map_err(|_| Error::new(Code::BadArgs, format!("{} isn't one of Rift's undos", manifest.display())))?;
+    if m["top"].as_str() != Some(&repo.top.display().to_string()) {
+        return Err(Error::new(Code::BadArgs, "that undo is for another repository").at(repo.top.display().to_string()));
+    }
+    let index: Vec<(Entry, Entry)> = m["index"].as_array().cloned().unwrap_or_default().iter()
+        .map(|x| (entry_of(&x["before"]), entry_of(&x["after"]))).collect();
+    let mut files = Vec::new();
+    for x in m["files"].as_array().cloned().unwrap_or_default() {
+        files.push((x["path"].as_str().unwrap_or("").to_string(), held_of(&x["before"])?, held_of(&x["after"])?));
+    }
+    // Nothing is put back over something newer.
+    let paths: Vec<String> = index.iter().map(|(b, _)| b.path.clone()).collect();
+    let now = entries(repo, &paths)?;
+    for ((_, after), now) in index.iter().zip(now.iter()) {
+        if after != now {
+            return Err(Error::new(Code::Changed, format!("{} was staged or unstaged since", after.path))
+                .help("Rift won't undo over that: what's staged now stays")
+                .at(repo.top.display().to_string()));
+        }
+    }
+    for (path, _, after) in &files {
+        if held(&repo.top.join(path))? != *after {
+            return Err(Error::new(Code::Changed, format!("{path} changed since"))
+                .help("Rift won't undo over that: the file stays as it is now")
+                .at(repo.top.display().to_string()));
+        }
+    }
+    for (path, before, _) in &files {
+        put(&repo.top.join(path), before.as_ref())?;
+    }
+    restore_index(repo, &index.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>())?;
+    let mut touched: Vec<String> = paths;
+    for (p, _, _) in files {
+        if !touched.contains(&p) {
+            touched.push(p);
+        }
+    }
+    // Done: its files go, as an undo is taken once.
+    for x in m["files"].as_array().cloned().unwrap_or_default() {
+        for side in ["before", "after"] {
+            if let Some(f) = x[side]["file"].as_str() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(manifest);
+    Ok(touched)
+}
+
+// ---------------------------------------------------------------- stage, unstage, throw away
+
+/// What a stage or a throw-away did: the files it changed (none when the
+/// lines asked for were already that way), and the undo.
+pub struct Done {
+    pub files: Vec<String>,
+    pub undo: Option<PathBuf>,
+}
+
+fn paths_of(file: &File) -> Vec<String> {
+    let mut p = vec![file.path.clone()];
+    if let Some(old) = &file.old_path {
+        p.push(old.clone());
+    }
+    p
+}
+
+/// The lines left to review in FILE (the index against it): a new file's
+/// are all of it.
+fn left(repo: &Repo, file: &File, ita: bool) -> Result<Vec<Raw>> {
+    if file.untracked || ita {
+        let now = std::fs::read(repo.top.join(&file.path)).unwrap_or_default();
+        let (lines, ends) = lines_of(&now);
+        let n = lines.len() as u32;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let lines = lines.into_iter().enumerate().map(|(i, text)| RawLine {
+            kind: b'+', old: None, new: Some(i as u32 + 1), text, last: i as u32 + 1 == n && !ends,
+        }).collect();
+        return Ok(vec![Raw { old_start: 1, old_lines: 0, new_start: 1, new_lines: n, lines }]);
+    }
+    Ok(read(&diff_of(repo, "B", &[&literal(&file.path)])?).remove(&file.path).map(|s| s.hunks).unwrap_or_default())
+}
+
+/// Which lines of B (the index against the file) PICKS are. SOURCE says how
+/// a removed line is numbered: from the last commit (diff), or from the
+/// index (todo).
+fn in_b(repo: &Repo, file: &File, b: &[Raw], picks: &[Pick], source: &Source) -> Result<Chosen> {
+    let a = if matches!(source, Source::Todo) || file.untracked {
+        Vec::new()
+    } else {
+        let mut ps = vec![literal(&file.path)];
+        if let Some(old) = &file.old_path {
+            ps.push(literal(old));
+        }
+        let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+        read(&diff_of(repo, "A", &refs)?).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
+    };
+    let a_del = Ranges(a.iter().filter(|h| h.old_lines > 0).map(|h| (h.old_start, h.old_lines)).collect());
+    let mut olds = std::collections::HashSet::new();
+    let mut news = std::collections::HashSet::new();
+    for p in picks {
+        match *p {
+            Pick::New(n) => {
+                news.insert(n);
+            }
+            Pick::Old(n) if matches!(source, Source::Todo) => {
+                olds.insert(n);
+            }
+            // Removed in the index already: reviewed, nothing left to do.
+            Pick::Old(n) if a_del.has(n) => {}
+            Pick::Old(n) => {
+                olds.insert(old_to_new(&a, n));
+            }
+        }
+    }
+    Ok(choose(b, |l| match l.kind {
+        b'+' => l.new.is_some_and(|n| news.contains(&n)),
+        _ => l.old.is_some_and(|n| olds.contains(&n)),
+    }))
+}
+
+/// Stages (or with UNSTAGE takes back) FILES whole, or PICKS of one file's
+/// lines. Reviewed is staged, so this is what `m` does.
+pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Source, unstage: bool) -> Result<Done> {
+    if matches!(source, Source::Show(_)) {
+        return Err(Error::new(Code::BadArgs, "a commit is already made: there's nothing in it to stage")
+            .help("staging is for what isn't committed yet: --source diff or todo"));
+    }
+    if unstage && matches!(source, Source::Todo) && picks.is_some() {
+        return Err(Error::new(Code::BadArgs, "nothing staged shows in todo, so nothing there can be unstaged")
+            .help("unstage lines from --source diff, where the staged ones show"));
+    }
+    let mut paths = Vec::new();
+    for f in files {
+        if f.conflict {
+            return Err(Error::new(Code::Conflict, format!("{} is in a merge conflict", f.path))
+                .help("settle it with git first (lazygit, ^b g); Rift leaves conflicts to git")
+                .at(repo.top.display().to_string()));
+        }
+        for p in paths_of(f) {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    let before = entries(repo, &paths)?;
+    let whole = |paths: &[String]| -> Result<()> {
+        // A rename's old name, gone from the files and the index, isn't
+        // something git add can name.
+        let lits: Vec<String> = paths
+            .iter()
+            .filter(|p| unstage || repo.top.join(p).symlink_metadata().is_ok() || before.iter().any(|e| &e.path == *p && e.line.is_some()))
+            .map(|p| literal(p))
+            .collect();
+        if lits.is_empty() {
+            return Ok(());
+        }
+        if !unstage {
+            let mut args = vec!["add".to_string(), "-A".into(), "--".into()];
+            args.extend(lits);
+            need(git_write(&repo.top, &args)?, "git add", &repo.top)?;
+        } else if repo.initial {
+            // No commit to go back to: unstaged is new to git again.
+            drop_index(repo, paths)?;
+        } else {
+            let mut args = vec!["reset".to_string(), "-q".into(), repo.base.clone(), "--".into()];
+            args.extend(lits);
+            // git reset exits 1 when files are left changed: that's fine.
+            let out = git_write(&repo.top, &args)?;
+            if !out.ok() && !out.err.trim().is_empty() {
+                need(out, "git reset", &repo.top)?;
+            }
+        }
+        Ok(())
+    };
+    match picks {
+        None => whole(&paths)?,
+        Some(picks) => {
+            let [file] = files else {
+                return Err(Error::new(Code::BadArgs, "--lines is for one file at a time").help("one --path with it"));
+            };
+            let ita = before.first().is_some_and(|e| e.ita);
+            if file.binary {
+                return Err(Error::new(Code::BadArgs, format!("{} is binary: it has no lines to stage", file.path))
+                    .help("stage it whole: no --lines"));
+            }
+            if !unstage {
+                let b = left(repo, file, ita)?;
+                let chosen = in_b(repo, file, &b, picks, source)?;
+                if chosen.is_empty() {
+                    return Ok(Done { files: Vec::new(), undo: None });
+                }
+                if chosen.len() == every(&b) {
+                    whole(&paths)?;
+                } else {
+                    let old = if file.untracked || ita { Vec::new() } else { index_text(repo, &file.path)? };
+                    if binary(&old) {
+                        return Err(Error::new(Code::BadArgs, format!("{} is binary: it has no lines to stage", file.path)));
+                    }
+                    let mode = before[0].line.as_deref().and_then(|l| l.split(' ').next()).map(str::to_string)
+                        .or_else(|| head_mode(repo, &file.path))
+                        .unwrap_or_else(|| worktree_mode(&repo.top.join(&file.path)));
+                    if mode == "120000" || mode == "160000" {
+                        return Err(Error::new(Code::BadArgs, format!("{} is a link: it stages whole", file.path)));
+                    }
+                    set_index(repo, &file.path, &forward(&old, &b, &chosen), &mode)?;
+                }
+            } else {
+                let mut ps = vec![literal(&file.path)];
+                if let Some(o) = &file.old_path {
+                    ps.push(literal(o));
+                }
+                let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+                let a = read(&diff_of(repo, "A", &refs)?).remove(&file.path).map(|s| s.hunks).unwrap_or_default();
+                let b = if file.untracked { Vec::new() } else {
+                    read(&diff_of(repo, "B", &refs[..1])?).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
+                };
+                let b_add = Ranges(b.iter().filter(|h| h.new_lines > 0).map(|h| (h.new_start, h.new_lines)).collect());
+                let mut olds = std::collections::HashSet::new();
+                let mut news = std::collections::HashSet::new();
+                for p in picks {
+                    match *p {
+                        Pick::Old(n) => {
+                            olds.insert(n);
+                        }
+                        // Not in the index yet: not reviewed, nothing to take back.
+                        Pick::New(n) if b_add.has(n) => {}
+                        Pick::New(n) => {
+                            news.insert(new_to_old(&b, n));
+                        }
+                    }
+                }
+                let chosen = choose(&a, |l| match l.kind {
+                    b'+' => l.new.is_some_and(|n| news.contains(&n)),
+                    _ => l.old.is_some_and(|n| olds.contains(&n)),
+                });
+                if chosen.is_empty() {
+                    return Ok(Done { files: Vec::new(), undo: None });
+                }
+                if chosen.len() == every(&a) {
+                    whole(&paths)?;
+                } else {
+                    let now = index_text(repo, &file.path)?;
+                    let mode = before[0].line.as_deref().and_then(|l| l.split(' ').next()).map(str::to_string)
+                        .or_else(|| head_mode(repo, file.old_path.as_deref().unwrap_or(&file.path)))
+                        .unwrap_or_else(|| "100644".to_string());
+                    set_index(repo, &file.path, &revert(&now, &a, &chosen), &mode)?;
+                }
+            }
+        }
+    }
+    let after = entries(repo, &paths)?;
+    let changed: Vec<String> = before.iter().zip(after.iter()).filter(|(b, a)| b != a).map(|(b, _)| b.path.clone()).collect();
+    if changed.is_empty() {
+        return Ok(Done { files: Vec::new(), undo: None });
+    }
+    let u = Undo { before, after, files_before: Vec::new(), files_after: Vec::new() };
+    let what = if unstage { "unstaged" } else { "staged" };
+    Ok(Done { files: changed, undo: Some(keep(repo, what, &u)?) })
+}
+
+fn worktree_mode(path: &Path) -> String {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => "120000".into(),
+        Ok(m) if mode_of(&m) & 0o111 != 0 => "100755".into(),
+        _ => "100644".into(),
+    }
+}
+
+/// Throws away what's left to review: FILES' changes since the index (a file
+/// nobody added goes), or PICKS of one file's lines. What's staged stays:
+/// reviewed lines are never thrown away.
+pub fn discard(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Source) -> Result<Done> {
+    if matches!(source, Source::Show(_)) {
+        return Err(Error::new(Code::BadArgs, "a commit can't be thrown away here").help("that's for git (lazygit, ^b g)"));
+    }
+    let mut paths = Vec::new();
+    for f in files {
+        if f.conflict {
+            return Err(Error::new(Code::Conflict, format!("{} is in a merge conflict", f.path))
+                .help("settle it with git first (lazygit, ^b g)")
+                .at(repo.top.display().to_string()));
+        }
+        if !paths.contains(&f.path) {
+            paths.push(f.path.clone());
+        }
+    }
+    let before = entries(repo, &paths)?;
+    let mut files_before = Vec::new();
+    for p in &paths {
+        files_before.push((p.clone(), held(&repo.top.join(p))?));
+    }
+    for (i, f) in files.iter().enumerate() {
+        let ita = before.iter().find(|e| e.path == f.path).is_some_and(|e| e.ita);
+        let full = repo.top.join(&f.path);
+        let whole = |f: &File| -> Result<()> {
+            if f.untracked || ita {
+                put(&full, None)?;
+                if ita {
+                    drop_index(repo, std::slice::from_ref(&f.path))?;
+                }
+                Ok(())
+            } else {
+                need(git_write(&repo.top, &["checkout", "-q", "--", &literal(&f.path)])?, "git checkout", &repo.top).map(|_| ())
+            }
+        };
+        match picks {
+            None => whole(f)?,
+            Some(picks) => {
+                if files.len() != 1 {
+                    return Err(Error::new(Code::BadArgs, "--lines is for one file at a time").help("one --path with it"));
+                }
+                let b = left(repo, f, ita)?;
+                let chosen = in_b(repo, f, &b, picks, source)?;
+                if chosen.is_empty() {
+                    continue;
+                }
+                if chosen.len() == every(&b) {
+                    whole(f)?;
+                    continue;
+                }
+                let Some(now) = files_before[i].1.clone() else {
+                    return Err(Error::new(Code::NoSuchFile, format!("{} isn't there any more", f.path)));
+                };
+                if now.link || binary(&now.bytes) {
+                    return Err(Error::new(Code::BadArgs, format!("{} has no lines to throw away one by one", f.path))
+                        .help("throw it away whole: no --lines"));
+                }
+                put(&full, Some(&Held { bytes: revert(&now.bytes, &b, &chosen), ..now }))?;
+            }
+        }
+    }
+    let after = entries(repo, &paths)?;
+    let mut files_after = Vec::new();
+    for p in &paths {
+        files_after.push((p.clone(), held(&repo.top.join(p))?));
+    }
+    let changed: Vec<String> = paths.iter().enumerate()
+        .filter(|(i, _)| files_before[*i].1 != files_after[*i].1 || before[*i] != after[*i])
+        .map(|(_, p)| p.clone()).collect();
+    if changed.is_empty() {
+        return Ok(Done { files: Vec::new(), undo: None });
+    }
+    let u = Undo { before, after, files_before, files_after };
+    Ok(Done { files: changed, undo: Some(keep(repo, "threw away", &u)?) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hunks(diff: &str) -> Vec<Raw> {
+        read(diff.as_bytes()).into_values().next().map(|s| s.hunks).unwrap_or_default()
+    }
+    fn all(h: &[Raw]) -> Chosen {
+        choose(h, |_| true)
+    }
+
+    const ONE: &str = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -2 +2,2 @@\n-b\n+B\n+B2\n@@ -4,0 +6 @@\n+after d\n";
+
+    #[test]
+    fn reads_the_lines_each_hunk_removes_and_adds() {
+        let got = read(ONE.as_bytes());
+        let f = &got["f"];
+        assert_eq!(f.del, Ranges(vec![(2, 1)]));
+        assert_eq!(f.add, Ranges(vec![(2, 2), (6, 1)]));
+        assert_eq!(f.hunks.len(), 2);
+        assert_eq!(f.hunks[1].old_start, 5, "an insertion after line 4 goes before line 5");
+        assert_eq!(f.hunks[0].lines[0], RawLine { kind: b'-', old: Some(2), new: None, text: b"b".to_vec(), last: false });
+    }
+
+    #[test]
+    fn a_removed_line_that_reads_like_a_header_is_a_line() {
+        let d = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n--- x\n-+++ y\n+z\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-1\n+2\n";
+        let got = read(d.as_bytes());
+        assert_eq!(got["f"].hunks[0].lines.len(), 3);
+        assert_eq!(got["f"].hunks[0].lines[0].text, b"-- x".to_vec());
+        assert_eq!(got["g"].del, Ranges(vec![(1, 1)]));
+    }
+
+    #[test]
+    fn a_deleted_file_goes_by_its_old_path_and_odd_names_are_unquoted() {
+        let d = "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n\
+diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n+++ \"b/sp\\303\\251ce\"\n@@ -1 +1 @@\n-x\n+y\n";
+        let got = read(d.as_bytes());
+        assert_eq!(got["gone"].del, Ranges(vec![(1, 2)]));
+        assert!(got.contains_key("sp\u{e9}ce"), "{:?}", got.keys());
+    }
+
+    #[test]
+    fn no_newline_at_the_end_is_kept_on_its_line() {
+        let d = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n";
+        let h = hunks(d);
+        assert!(h[0].lines[0].last && !h[0].lines[1].last);
+    }
+
+    #[test]
+    fn crlf_and_bytes_that_arent_utf8_stay_as_they_are() {
+        let d = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\r\n+\xe9\r\n";
+        let h = read(d).remove("f").unwrap().hunks;
+        assert_eq!(h[0].lines[1].text, b"\xe9\r".to_vec());
+    }
+
+    #[test]
+    fn lines_overlap_and_move_between_versions() {
+        let a = Ranges(vec![(2, 3), (10, 1)]);
+        assert!(a.has(4) && !a.has(5) && a.has(10));
+        assert_eq!(a.len(), 4);
+        assert_eq!(a.overlap(&Ranges(vec![(3, 10)])), 3);
+        let h = hunks(ONE);
+        assert_eq!(old_to_new(&h, 1), 1);
+        assert_eq!(old_to_new(&h, 3), 4, "after a line became two");
+        assert_eq!(old_to_new(&h, 5), 7, "after the insertion too");
+        assert_eq!(new_to_old(&h, 4), 3);
+        assert_eq!(new_to_old(&h, 7), 5);
+    }
+
+    #[test]
+    fn picks_read_signs_and_runs() {
+        assert_eq!(picks("+2,-3:4").unwrap(), vec![Pick::New(2), Pick::Old(3), Pick::Old(4)]);
+        for bad in ["", "2", "+0", "+5:3", "*1", "+x", "+1:"] {
+            assert!(picks(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn staging_some_lines_makes_only_those_changes() {
+        let old = b"a\nb\nc\nd\n";
+        let h = hunks(ONE);
+        // Only the first hunk's added B (not its removal, not B2).
+        let chosen = choose(&h, |l| l.kind == b'+' && l.new == Some(2));
+        assert_eq!(forward(old, &h, &chosen), b"a\nb\nB\nc\nd\n".to_vec());
+        // The removal and B2.
+        let chosen = choose(&h, |l| l.kind == b'-' || l.new == Some(3));
+        assert_eq!(forward(old, &h, &chosen), b"a\nB2\nc\nd\n".to_vec());
+        // Everything is the new file.
+        assert_eq!(forward(old, &h, &all(&h)), b"a\nB\nB2\nc\nd\nafter d\n".to_vec());
+        assert_eq!(forward(old, &h, &Chosen::new()), old.to_vec(), "nothing chosen, nothing changes");
+    }
+
+    #[test]
+    fn taking_lines_back_out_leaves_the_rest() {
+        let new = b"a\nB\nB2\nc\nd\nafter d\n";
+        let h = hunks(ONE);
+        let chosen = choose(&h, |l| l.kind == b'+' && l.new == Some(6));
+        assert_eq!(revert(new, &h, &chosen), b"a\nB\nB2\nc\nd\n".to_vec());
+        let chosen = choose(&h, |l| l.kind == b'-');
+        assert_eq!(revert(new, &h, &chosen), b"a\nb\nB\nB2\nc\nd\nafter d\n".to_vec());
+        assert_eq!(revert(new, &h, &all(&h)), b"a\nb\nc\nd\n".to_vec());
+    }
+
+    #[test]
+    fn the_last_line_keeps_or_loses_its_newline_as_the_side_it_came_from() {
+        // a, b (no newline) -> a, b, c (newline): adding c after b gives b its newline.
+        let d = "--- a/f\n+++ b/f\n@@ -2 +2,2 @@\n-b\n\\ No newline at end of file\n+b\n+c\n";
+        let h = hunks(d);
+        let only_c = choose(&h, |l| l.kind == b'+' && l.new == Some(3));
+        assert_eq!(forward(b"a\nb", &h, &only_c), b"a\nb\nc\n".to_vec());
+        let only_fix = choose(&h, |l| l.old == Some(2) || l.new == Some(2));
+        assert_eq!(forward(b"a\nb", &h, &only_fix), b"a\nb\n".to_vec());
+        assert_eq!(forward(b"a\nb", &h, &Chosen::new()), b"a\nb".to_vec());
+        assert_eq!(revert(b"a\nb\nc\n", &h, &only_c), b"a\nb\n".to_vec());
+    }
+
+    #[test]
+    fn a_whole_new_file_from_nothing() {
+        let d = "--- /dev/null\n+++ b/n\n@@ -0,0 +1,3 @@\n+x\n+y\n+z\n";
+        let h = hunks(d);
+        let two = choose(&h, |l| l.new != Some(2));
+        assert_eq!(forward(b"", &h, &two), b"x\nz\n".to_vec());
+        assert_eq!(revert(b"x\ny\nz\n", &h, &two), b"y\n".to_vec());
+    }
+}
