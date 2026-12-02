@@ -188,7 +188,8 @@ Options
   --no-syntax         skip the colours
   --no-words          skip the marks on the words that changed
   --json              JSON even in a terminal
-  --only PATH         (apply) only this file of the patch; repeat it
+  --only PATH         (apply) only this file of the patch, or PATH@2 for just
+                      that file's second change; repeat it
   --check             (apply) would it land? change nothing
   --reverse           (apply) undo it
   --note TEXT         (propose) what the change is for
@@ -391,6 +392,9 @@ fn do_diff(f: &Flags) -> Result<Value> {
         "language": language,
         "binary": file.binary || (out_hunks.is_empty() && file.add == 0 && file.del == 0 && file.status != 'M'),
         "truncated": truncated,
+        // The diff itself, so the panel can send this file's change on
+        // without asking again.
+        "patch": text,
         "hunks": out_hunks,
         "error": Value::Null,
     }))
@@ -509,11 +513,30 @@ fn do_check(f: &Flags) -> Result<Value> {
 /// yes. Nothing is changed here.
 fn do_patch(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
+    // What the message says about itself: who it is from, what it is for, and
+    // any remark on the lines it names. The panel shows these above the diff,
+    // and keeps none of them.
+    let mut from = Value::Null;
+    let mut note = Value::Null;
+    let mut base = Value::Null;
+    let mut notes: Vec<Value> = Vec::new();
     let text = if let Some(path) = &f.patch {
         std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
     } else {
         let (_, m) = message_of(f)?;
-        patch::of(&dir, &m)?.text
+        match &m {
+            proto::Message::Change { from: who, note: why, base: against, .. } => {
+                from = who.clone().map(Value::from).unwrap_or(Value::Null);
+                note = why.clone().map(Value::from).unwrap_or(Value::Null);
+                base = against.clone().map(Value::from).unwrap_or(Value::Null);
+            }
+            proto::Message::Code { places } => {
+                for p in places.iter().filter(|p| p.note.is_some()) {
+                    notes.push(json!({ "file": p.file, "lines": [p.first, p.last], "note": p.note }));
+                }
+            }
+        }
+        patch::of(&dir, &m)?
     };
     if text.trim().is_empty() {
         return Err(Error::new(Code::BadMessage, "that patch is empty").help("a unified diff, as git writes one"));
@@ -533,6 +556,10 @@ fn do_patch(f: &Flags) -> Result<Value> {
         "rift": 1,
         "kind": "patch",
         "root": dir.display().to_string(),
+        "from": from,
+        "note": note,
+        "base": base,
+        "notes": notes,
         "files": files.iter().map(|path| file_patch(&text, path, f)).collect::<Vec<_>>(),
         "patch": text,
         "lands": lands,
@@ -544,7 +571,7 @@ fn do_patch(f: &Flags) -> Result<Value> {
 /// One file's part of a patch, with its lines taken apart (and coloured
 /// against the file as it is now, which is what the change is against).
 fn file_patch(text: &str, path: &str, f: &Flags) -> Value {
-    let mine = patch::only(text, &[path.to_string()]);
+    let mine = patch::only(text, &patch::picks(text, &[path.to_string()]).unwrap_or_default());
     let hunks = diff::parse(&mine);
     let add: usize = hunks.iter().map(|h| h.lines.iter().filter(|l| l.kind == '+').count()).sum();
     let del: usize = hunks.iter().map(|h| h.lines.iter().filter(|l| l.kind == '-').count()).sum();
@@ -565,7 +592,8 @@ fn file_patch(text: &str, path: &str, f: &Flags) -> Value {
 }
 
 /// Makes the change, all of it or none (that is `git apply`), and keeps the
-/// patch so it can be undone. `--only` leaves the other files out, `--check`
+/// patch so it can be undone. `--only` leaves the other files (or the other
+/// single changes) out, `--check`
 /// changes nothing and `--reverse` puts a change back.
 fn do_apply(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
@@ -577,9 +605,10 @@ fn do_apply(f: &Flags) -> Result<Value> {
         std::fs::read_to_string(path).map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?
     } else {
         let (_, m) = message_of(f)?;
-        patch::of(&dir, &m)?.text
+        patch::of(&dir, &m)?
     };
-    let text = if f.only.is_empty() { whole.clone() } else { patch::only(&whole, &f.only) };
+    let picks = patch::picks(&whole, &f.only)?;
+    let text = if picks.is_empty() { whole.clone() } else { patch::only(&whole, &picks) };
     if text.trim().is_empty() {
         return Err(Error::new(
             Code::BadMessage,
@@ -623,7 +652,7 @@ fn do_propose(f: &Flags) -> Result<Value> {
             .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?,
         (None, Some(_)) => {
             let (_, m) = message_of(f)?;
-            patch::of(&dir, &m)?.text
+            patch::of(&dir, &m)?
         }
         (None, None) => return Err(Error::new(Code::BadArgs, "--patch names the diff to send")
             .help("a unified diff; --message takes a rift message instead")),

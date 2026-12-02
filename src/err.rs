@@ -23,9 +23,8 @@ pub enum Code {
     NoGit,
     /// No such file in that folder or commit.
     NoSuchFile,
-    /// A path that points outside the folder being reviewed.
-    OutsideRoot,
-    /// A rift message that doesn't follow the protocol.
+    /// A rift message that doesn't follow the protocol (a path leading out of
+    /// the folder is one).
     BadMessage,
     /// `git apply` refused the change.
     ApplyFailed,
@@ -42,7 +41,6 @@ impl Code {
             Code::GitFailed => "git_failed",
             Code::NoGit => "no_git",
             Code::NoSuchFile => "no_such_file",
-            Code::OutsideRoot => "outside_root",
             Code::BadMessage => "bad_message",
             Code::ApplyFailed => "apply_failed",
             Code::Io => "io",

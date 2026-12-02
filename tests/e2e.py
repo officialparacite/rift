@@ -538,6 +538,60 @@ try:
 
     ok("propose: a diff wrapped as a message, which Rift reads back and applies", check_propose)
 
+    def check_one_change():
+        # Two changes in one file, far apart, so git writes two hunks.
+        write(f"{repo}/long.txt", "".join(f"line {i}\n" for i in range(1, 41)))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "long")
+        lines = [f"line {i}\n" for i in range(1, 41)]
+        lines[1] = "LINE 2\n"
+        lines[29] = "LINE 30\n"
+        write(f"{repo}/long.txt", "".join(lines))
+        patch = git(repo, "diff", "--", "long.txt")
+        git(repo, "checkout", "--", "long.txt")
+        path = os.path.join(TMP2, "two.diff")
+        write(path, patch)
+        out = rift("patch", "--root", repo, "--patch", path)
+        assert len(out["files"]) == 1 and len(out["files"][0]["hunks"]) == 2, out["files"]
+        # Just the second one: the first line is left as it was.
+        rift("apply", "--root", repo, "--patch", path, "--only", "long.txt@2")
+        now = open(f"{repo}/long.txt").read().split("\n")
+        assert now[1] == "line 2" and now[29] == "LINE 30", now[:3]
+        # Then the first, on top of it: both are in.
+        rift("apply", "--root", repo, "--patch", path, "--only", "long.txt@1")
+        now = open(f"{repo}/long.txt").read().split("\n")
+        assert now[1] == "LINE 2" and now[29] == "LINE 30", now[:3]
+        # A change that isn't there is refused by name, before anything moves.
+        out = rift("apply", "--root", repo, "--patch", path, "--only", "long.txt@3", code=1)
+        assert out["code"] == "bad_args" and "has 2 changes" in out["message"], out
+        git(repo, "checkout", "--", "long.txt")
+
+    ok("--only takes one change out of a file and leaves the rest of it alone", check_one_change)
+
+    def check_words():
+        # What a message says about itself comes back with the patch, so the
+        # panel can show who it is from and why before anybody says yes.
+        patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n"
+        path = os.path.join(TMP2, "words.diff")
+        write(path, patch)
+        sent = rift("propose", "--root", repo, "--patch", path, "--from", "Kiro", "--note", "shout it")
+        out = rift("patch", "--root", repo, "--message", msg(sent, "words.json"))
+        assert out["from"] == "Kiro" and out["note"] == "shout it", out
+        assert len(out["base"]) == 40 and out["notes"] == [], out
+        # A remark on some lines comes back the same way.
+        out = rift("patch", "--root", repo, "--message", msg(
+            {"rift": 1, "kind": "code", "places": [
+                {"file": "a.txt", "lines": [1, 1], "code": "one", "replace_with": "ONE", "note": "louder"},
+                {"file": "a.txt", "lines": [2, 2], "code": "two", "replace_with": "TWO", "note": None}]},
+            "noted.json"))
+        assert out["notes"] == [{"file": "a.txt", "lines": [1, 1], "note": "louder"}], out["notes"]
+        assert out["from"] is None and out["note"] is None, out
+        # A bare patch says nothing about itself, and admits it.
+        out = rift("patch", "--root", repo, "--patch", path)
+        assert out["from"] is None and out["note"] is None and out["base"] is None and out["notes"] == [], out
+
+    ok("patch: who a change is from, what it is for, and a remark on some lines", check_words)
+
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
         assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"

@@ -81,8 +81,9 @@ rift propose --root DIR --patch d.diff --from Kiro  a diff as a message
 
 Changes are made with `git apply`, so a run is all or nothing, code that moved
 is still found, and code that changed under you is refused instead of mangled.
-The patch that was applied is kept in `$TMPDIR/rift-undo/`: run backwards, it
-is the undo.
+`--only PATH` keeps one file of a change and `--only PATH@2` one single
+change inside it. The patch that was applied is kept in `$TMPDIR/rift-undo/`:
+run backwards, it is the undo.
 
 ## When it can't
 

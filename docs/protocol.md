@@ -90,15 +90,22 @@ rift propose --root DIR --patch d.diff --from Kiro --note "why"
 
 `rift patch` answers with the change taken apart the same way `rift diff`
 takes one apart, so the panel can show it before anybody says yes, plus
-`lands`: whether git would accept it, and `why` when it wouldn't.
+`lands`: whether git would accept it, and `why` when it wouldn't. It also
+hands back what the message said about itself — `from`, `note`, `base`, and
+`notes` (one entry per place that carries a remark) — so the panel can show
+who a change is from and what it is for above the diff. A bare patch has
+none of those, and says so with nulls.
 
 `rift apply` is `git apply` underneath, so a run is all or nothing. It keeps
 the patch it applied under `$TMPDIR/rift-undo/` and names the file in `undo`:
 applied backwards (`--reverse`), that patch puts everything back exactly. They
 live in /tmp on purpose, so a restart is allowed to forget them.
 
-`--only PATH` leaves the other files of a patch out; `--check` changes nothing
-and only says whether it would land.
+`--only PATH` leaves the other files of a patch out, and `--only PATH@2`
+leaves everything but that file's second change out (the changes of a file are
+numbered from 1, in the order `rift patch` lists them). Repeat it to keep
+several. A name that isn't in the patch is refused, so a typo can't quietly
+apply nothing. `--check` changes nothing and only says whether it would land.
 
 ## When Rift says no
 
