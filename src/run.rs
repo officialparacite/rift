@@ -40,9 +40,44 @@ impl Out {
     }
 }
 
+/// The git to run: the one on PATH, as a shell would find it. On macOS
+/// `/usr/bin/git` isn't git but Apple's stub, which on every call looks up
+/// the active developer folder (xcode-select) and runs the git inside it:
+/// that costs about 15 ms a call, and far more when several run at once.
+/// Rift looks it up once, the stub's own way ($DEVELOPER_DIR, else the
+/// folder xcode-select points at), and runs that git itself. Anything else
+/// on PATH (Homebrew's git, a Linux git) is run as it is.
+fn program() -> &'static OsStr {
+    static GIT: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    GIT.get_or_init(|| real_git().unwrap_or_else(|| "git".into()))
+}
+
+#[cfg(target_os = "macos")]
+fn real_git() -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |p: &Path| std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false);
+    // What a shell would run.
+    let first = std::env::var_os("PATH")?;
+    let found = std::env::split_paths(&first).map(|d| d.join("git")).find(|p| runnable(p))?;
+    if found != Path::new("/usr/bin/git") {
+        return None;
+    }
+    let developer = match std::env::var_os("DEVELOPER_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => std::fs::read_link("/var/db/xcode_select_link").ok()?,
+    };
+    let git = developer.join("usr/bin/git");
+    runnable(&git).then(|| git.into_os_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn real_git() -> Option<std::ffi::OsString> {
+    None
+}
+
 /// Runs git in `cwd` with Rift's read flags in front.
 pub fn git<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(program());
     cmd.args(READ);
     cmd.args(args);
     cmd.current_dir(cwd);
@@ -51,7 +86,7 @@ pub fn git<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
 
 /// Runs git without the read flags, for commands that must write (apply).
 pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(program());
     cmd.args(args);
     cmd.current_dir(cwd);
     at(cmd, cwd)
@@ -62,7 +97,7 @@ pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
 pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Result<Out> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(program());
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
