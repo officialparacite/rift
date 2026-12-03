@@ -356,7 +356,9 @@ pub fn picks(spec: &str) -> Result<Vec<Pick>> {
     };
     let mut out = Vec::new();
     for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (sign, rest) = part.split_at(1);
+        // (Its first character may be any: "−4" is refused, not a panic.)
+        let at = part.chars().next().map(char::len_utf8).unwrap_or(0);
+        let (sign, rest) = part.split_at(at);
         let (a, b) = match rest.split_once(':') {
             Some((a, b)) => (a.parse::<u32>().map_err(|_| bad())?, b.parse::<u32>().map_err(|_| bad())?),
             None => {
@@ -659,11 +661,7 @@ struct Undo {
 
 fn keep(repo: &Repo, what: &str, u: &Undo) -> Result<PathBuf> {
     let dir = crate::patch::keep_dir()?;
-    let stamp = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0)
-    );
+    let stamp = crate::patch::unique();
     let mut blobs = 0usize;
     let mut save = |h: &Option<Held>| -> Result<Value> {
         let Some(h) = h else { return Ok(Value::Null) };
@@ -1173,6 +1171,11 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         assert_eq!(picks("+2,-3:4").unwrap(), vec![Pick::New(2), Pick::Old(3), Pick::Old(4)]);
         for bad in ["", "2", "+0", "+5:3", "*1", "+x", "+1:"] {
             assert!(picks(bad).is_err(), "{bad}");
+        }
+        // A sign that isn't ASCII (a typographic minus or dash, an accent) is
+        // refused like any other, not a panic.
+        for bad in ["\u{2212}1", "\u{2013}1", "\u{e9}1", "+1,\u{2212}2"] {
+            assert_eq!(picks(bad).unwrap_err().code, Code::BadArgs, "{bad}");
         }
     }
 

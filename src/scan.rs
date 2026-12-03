@@ -556,14 +556,16 @@ fn added_whole(path: &Path, name: &str) -> String {
         return String::new();
     }
     let mode = if is_executable(path) { "100755" } else { "100644" };
-    let mut out = format!("diff --git a/{name} b/{name}\nnew file mode {mode}\n");
+    // A name with a tab, a quote or a backslash in it is quoted, as git does.
+    let (a, b) = (crate::patch::quoted("a/", name), crate::patch::quoted("b/", name));
+    let mut out = format!("diff --git {a} {b}\nnew file mode {mode}\n");
     let text = String::from_utf8_lossy(&bytes);
     let body = text.strip_suffix('\n').unwrap_or(&text);
     if body.is_empty() && bytes.is_empty() {
         return out;
     }
     let lines: Vec<&str> = body.split('\n').collect();
-    out.push_str(&format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,{} @@\n", lines.len()));
+    out.push_str(&format!("--- /dev/null\n+++ {b}\n@@ -0,0 +1,{} @@\n", lines.len()));
     for line in lines {
         out.push('+');
         out.push_str(line);

@@ -1180,9 +1180,18 @@ fn picked_files(f: &Flags, repo: &Repo) -> Result<Vec<File>> {
         return Err(Error::new(Code::BadArgs, "--path says which file").help("one --path per file; --lines with one of them"));
     }
     let mut out: Vec<File> = Vec::new();
+    // todo shows no rename (it's the index against the files), but a
+    // renamed file is staged and unstaged by both its names, as in diff.
+    let mut renames: Option<Vec<File>> = None;
     for p in &f.paths {
         inside(p)?;
-        let file = changed_file(repo, &f.source, p)?;
+        let mut file = changed_file(repo, &f.source, p)?;
+        if matches!(f.source, Source::Todo) && file.old_path.is_none() {
+            if renames.is_none() {
+                renames = Some(scan::worktree_files(repo)?);
+            }
+            file.old_path = renames.iter().flatten().find(|x| x.path == file.path).and_then(|x| x.old_path.clone());
+        }
         if !out.iter().any(|x| x.path == file.path) {
             out.push(file);
         }

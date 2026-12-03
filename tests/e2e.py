@@ -133,6 +133,7 @@ try:
         assert files["new/deep.txt"]["untracked"], "a new folder is listed by its files, not as a folder"
         assert "new/" not in files, sorted(files)
         assert files["logo.png"]["binary"], files["logo.png"]
+        assert files["logo.png"]["changed"] is None and files["logo.png"]["reviewed"] is None, "a binary file has no lines to count"
         assert "keep.txt" not in files, "an unchanged file isn't a change"
         assert root["add"] == sum(f["add"] for f in root["files"])
 
@@ -199,6 +200,7 @@ try:
     def check_new_and_deleted():
         fresh = rift("diff", "--root", repo, "--path", "fresh.txt")
         assert lines_of(fresh) == [("+", None, 1, "one"), ("+", None, 2, "two"), ("+", None, 3, "three")], lines_of(fresh)
+        assert [l["reviewed"] for h in fresh["hunks"] for l in h["lines"]] == [False] * 3, "nobody added it yet: none of it is reviewed"
         gone = rift("diff", "--root", repo, "--path", "gone.txt")
         assert lines_of(gone) == [("-", 1, None, "bye")], lines_of(gone)
         moved = rift("diff", "--root", repo, "--path", "renamed.txt")
@@ -244,6 +246,7 @@ try:
         files = by_path(root)
         for name in ["with space.md", "it's.txt", "long.txt", "nonewline.txt", "crlf.txt"]:
             assert name in files, (name, sorted(files))
+        assert files["nonewline.txt"]["add"] == 1, "a last line with no newline is still a line"
         # git quotes a path with characters outside ASCII unless told not to;
         # whichever it does, rift can ask for that file's diff again.
         accented = [p for p in files if "t" in p and p.endswith(".txt") and p not in ("it's.txt", "long.txt", "nonewline.txt", "crlf.txt", "fresh.txt")]
@@ -263,6 +266,30 @@ try:
         assert [l[3] for l in lines_of(crlf)] == ["one", "two"], lines_of(crlf)
 
     ok("names with spaces, quotes and accents; a very long line; no newline at the end; CRLF", check_odd)
+
+    def check_tab_name():
+        # A new file whose name has a tab in it: its patch names it the way
+        # git would (in quotes), so the patch reads as one file and goes back.
+        odd = os.path.join(TMP, "tabname")
+        os.makedirs(odd)
+        git(odd, "init", "-q", "-b", "main")
+        write(f"{odd}/keep.txt", "k\n")
+        git(odd, "add", "-A")
+        git(odd, "commit", "-q", "-m", "one")
+        name = "tab\there.txt"
+        write(f"{odd}/{name}", "one\ntwo\n")
+        files = by_path(one_root("--root", odd))
+        assert name in files and files[name]["untracked"], sorted(files)
+        d = rift("diff", "--root", odd, "--path", name)
+        assert '"b/tab\\there.txt"' in d["patch"], d["patch"]
+        path = os.path.join(TMP, "tabname.diff")
+        write(path, d["patch"])
+        out = rift("patch", "--root", odd, "--patch", path)
+        assert [f["path"] for f in out["files"]] == [name], out["files"]
+        back = rift("apply", "--root", odd, "--patch", path, "--reverse", "--check")
+        assert back["checked"] is True and back["files"] == [name], back
+
+    ok("a new file with a tab in its name: its patch quotes it, reads as one file, and goes back", check_tab_name)
 
     def check_header_shaped_lines():
         # In SQL a comment starts "-- ": removed, git writes it "--- old",
@@ -653,6 +680,12 @@ try:
         assert open(f"{repo}/a.txt").read() == "ONE\ntwo\nthree\n"
         rift("apply", "--root", repo, "--message", wrapped, "--reverse")
         assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
+        # A message's diff whose last line has no newline after it lands too.
+        bare = msg({"rift": 1, "from": "Kiro", "diff": patch.rstrip("\n")}, "bare-diff.json")
+        rift("apply", "--root", repo, "--message", bare)
+        assert open(f"{repo}/a.txt").read() == "ONE\ntwo\nthree\n"
+        rift("apply", "--root", repo, "--message", bare, "--reverse")
+        assert open(f"{repo}/a.txt").read() == "one\ntwo\nthree\n"
         out = rift("propose", "--root", repo, "--patch", path, code=1)
         assert "--from says who" in out["message"], out
 
@@ -775,6 +808,9 @@ try:
         assert [l[2] for l in ls] == list(range(8, 15)), ls
         assert all(l[0] == " " and l[1] == l[2] for l in ls), "every line unchanged, with both numbers"
         assert ls[2][3] == "line 10"
+        # A:B reads as A-B, the way stage's runs are written.
+        out = rift("show", "--root", repo, "--path", "long.txt", "--lines", "10:12", "--context", "0")
+        assert [l[2] for l in lines_of(out)] == [10, 11, 12], lines_of(out)
         # Coloured as diffs are.
         out = rift("show", "--root", repo, "--path", "src/app.ts")
         parts = out["hunks"][0]["lines"][0]["parts"]
@@ -954,8 +990,36 @@ try:
         c = rift("diff", "--root", r, "--path", "a.txt", "--source", "show", "--rev", "HEAD")
         assert all(l["reviewed"] is None for h in c["hunks"] for l in h["lines"]), "a commit has no review"
         assert by_path(one_root("--root", r, "--source", "show"))["a.txt"]["changed"] is None
+        # --rev names the commit: the one before HEAD only added a.txt.
+        older = by_path(one_root("--root", r, "--source", "show", "--rev", "HEAD~1"))
+        assert set(older) == {"a.txt"} and (older["a.txt"]["status"], older["a.txt"]["add"]) == ("A", 10), older
 
     ok("reviewed is staged: each file's lines reviewed, each changed line's flag, and todo is what isn't staged", check_reviewed_is_staged)
+
+    def check_renamed_review():
+        # A renamed file's staged lines are reviewed like any other's; in todo
+        # (the index against the files) there is no rename, only what's left.
+        r = review_repo("renamed")
+        write(f"{r}/old.txt", "1\n2\n3\n4\n5\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        git(r, "mv", "old.txt", "new.txt")
+        write(f"{r}/new.txt", "1\n2\n4\n5\n")
+        git(r, "add", "-A")
+        write(f"{r}/new.txt", "1\n2\n4\n5\n6\n")
+        f = files_of(r)["new.txt"]
+        assert (f["status"], f["old_path"], f["changed"], f["reviewed"]) == ("R", "old.txt", 2, 1), f
+        got = changed_lines(rift("diff", "--root", r, "--path", "new.txt"))
+        assert got == [("-", 3, None, "3", True), ("+", None, 5, "6", False)], got
+        t = files_of(r, "--source", "todo")["new.txt"]
+        assert (t["status"], t["old_path"], t["add"], t["del"]) == ("M", None, 1, 0), t
+        # Unstaged from todo, a rename is both its names, as it is from diff:
+        # the old name's deletion isn't left staged behind it.
+        rift("stage", "--root", r, "--path", "new.txt", "--unstage", "--source", "todo")
+        st = git(r, "status", "--porcelain")
+        assert sorted(st.splitlines()) == [" D old.txt", "?? new.txt"], st
+
+    ok("a renamed file: its staged lines are reviewed, todo shows only what's left with no rename, and unstaging it there takes both names back", check_renamed_review)
 
     def check_stage_lines():
         r = review_repo("stage")
@@ -968,6 +1032,14 @@ try:
         assert out["kind"] == "staged" and out["files"] == ["a.txt"] and out["undo"], out
         assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
         assert open(f"{r}/a.txt").read() == "1\nTWO\n3\n4\n5\nsix\n7\n8\nnine\n10\neleven\n", "the file itself isn't touched"
+        # A sign that isn't + or - (a typographic minus, a dash) is refused, not a crash.
+        for sign in ["\u2212", "\u2013"]:
+            bad = rift("stage", "--root", r, "--path", "a.txt", "--lines", f"{sign}9", code=1)
+            assert bad["code"] == "bad_args" and "--lines wants" in bad["message"], bad
+        assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", "and nothing moved"
+        # Nothing staged shows in todo, so its lines can't be unstaged from there.
+        assert rift("stage", "--root", r, "--path", "a.txt", "--lines", "+2", "--unstage", "--source", "todo", code=1)["code"] == "bad_args"
+        assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", "and nothing moved"
         # From todo, a removed line is the index's number: line 9's change there is -9 too,
         # but after line 6 is staged as two lines... here: stage line 11 (eleven) and nine's removal.
         out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "+11,-9", "--source", "todo")
@@ -976,15 +1048,19 @@ try:
         again = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-2,+2")
         assert again["files"] == [] and again["undo"] is None, again
         # Unstage the removal of 9 (by the last commit's numbers): 9 is back in the index.
-        rift("stage", "--root", r, "--path", "a.txt", "--lines", "-9", "--unstage")
+        back = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-9", "--unstage")
+        assert back["kind"] == "unstaged" and back["files"] == ["a.txt"] and back["undo"], back
         assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n", cached(r, "a.txt")
         # An added line not staged yet can't be unstaged: nothing happens.
         assert rift("stage", "--root", r, "--path", "a.txt", "--lines", "+6", "--unstage")["files"] == []
         # Unstage eleven by the file's own number (+11).
         out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "+11", "--unstage")
         assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
+        # An undo is for the repository it was made in.
+        assert rift("undo", "--root", repo, "--undo", out["undo"], code=1)["code"] == "bad_args"
         # u: the unstage undone, exactly; once.
-        rift("undo", "--root", r, "--undo", out["undo"])
+        done = rift("undo", "--root", r, "--undo", out["undo"])
+        assert done["kind"] == "undone" and done["files"] == ["a.txt"], done
         assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n", cached(r, "a.txt")
         assert rift("undo", "--root", r, "--undo", out["undo"], code=1)["code"] == "no_such_file", "an undo is taken once"
         # Every line left picked is the whole file staged.
@@ -1008,6 +1084,39 @@ try:
         assert rift("stage", "--root", r, "--path", "a.txt", "--source", "show", code=1)["code"] == "bad_args"
 
     ok("stage: some lines (as diff or todo numbers them) or every line, unstage them, and undo once", check_stage_lines)
+
+    def check_stage_numbers():
+        # -N is the last commit's number, wherever the staged lines above it
+        # moved that line to in the index.
+        r = review_repo("numbers")
+        write(f"{r}/a.txt", "1\n2\n3\n4\n5\n6\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/a.txt", "1\n3\n4\n5\n6\n")
+        git(r, "add", "a.txt")
+        write(f"{r}/a.txt", "1\n5\n6\n")
+        # The last commit's 4 is the index's line 3, under 2's staged removal.
+        out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-4")
+        assert out["files"] == ["a.txt"] and cached(r, "a.txt") == b"1\n3\n5\n6\n", (out, cached(r, "a.txt"))
+        # 2's removal is reviewed already: picked again, nothing happens (3's is still left).
+        again = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-2")
+        assert again["files"] == [] and again["undo"] is None, again
+        assert cached(r, "a.txt") == b"1\n3\n5\n6\n", cached(r, "a.txt")
+        # An added line that isn't staged has nothing to take back, whatever is staged at its number.
+        s = review_repo("numbers-added")
+        write(f"{s}/a.txt", "1\n2\n3\n")
+        git(s, "add", "-A")
+        git(s, "commit", "-qm", "first")
+        write(f"{s}/a.txt", "1\nX\n2\n3\n")
+        git(s, "add", "a.txt")
+        write(f"{s}/a.txt", "1\nY\nX\n2\n3\n")
+        none = rift("stage", "--root", s, "--path", "a.txt", "--lines", "+2", "--unstage")
+        assert none["files"] == [] and cached(s, "a.txt") == b"1\nX\n2\n3\n", (none, cached(s, "a.txt"))
+        # X, by the file's own number (3), is what unstaging takes back.
+        rift("stage", "--root", s, "--path", "a.txt", "--lines", "+3", "--unstage")
+        assert cached(s, "a.txt") == b"1\n2\n3\n", cached(s, "a.txt")
+
+    ok("stage: lines are numbered as the view shows them, even under staged lines that moved the rest; staging a reviewed line again, or unstaging one that isn't staged, changes nothing", check_stage_numbers)
 
     def check_stage_files():
         r = review_repo("whole")
@@ -1052,21 +1161,43 @@ try:
         assert cached(r, "ita.txt") == b"y\n", cached(r, "ita.txt")
         rift("undo", "--root", r, "--undo", part["undo"])
         assert git(r, "status", "--porcelain=v2", "--", "ita.txt").startswith("1 .A "), "intent to add again"
+        # Every line of a deleted file picked: the deletion is staged, as whole.
+        rift("stage", "--root", r, "--path", "gone.txt", "--lines", "-1")
+        assert "D  gone.txt" in status(), status()
+        # A link is one line, its target: it stages whole, never one side of it.
+        ln = review_repo("link")
+        os.symlink("a.txt", f"{ln}/link")
+        git(ln, "add", "-A")
+        git(ln, "commit", "-qm", "link")
+        os.remove(f"{ln}/link")
+        os.symlink("b.txt", f"{ln}/link")
+        for lines in ("+1", "-1"):
+            assert rift("stage", "--root", ln, "--path", "link", "--lines", lines, code=1)["code"] == "bad_args", lines
+        assert git(ln, "diff", "--cached", "--name-only") == "", "nothing staged"
+        rift("stage", "--root", ln, "--path", "link")
+        assert git(ln, "status", "--porcelain=v1") == "M  link\n", git(ln, "status", "--porcelain=v1")
         # A conflict is git's to settle.
         c = review_repo("conflict")
         write(f"{c}/x.txt", "base\n")
+        write(f"{c}/my file.txt", "base\n")
         git(c, "add", "-A")
         git(c, "commit", "-qm", "base")
         git(c, "checkout", "-qb", "side")
         write(f"{c}/x.txt", "side\n")
+        write(f"{c}/my file.txt", "side\n")
         git(c, "commit", "-qam", "side")
         git(c, "checkout", "-q", "main")
         write(f"{c}/x.txt", "main\n")
+        write(f"{c}/my file.txt", "main\n")
         git(c, "commit", "-qam", "main")
         subprocess.run(["git", "merge", "side"], cwd=c, env=ENV, capture_output=True)
         for cmd in (("stage",), ("stage", "--lines", "+1"), ("discard",)):
             e = rift(cmd[0], "--root", c, "--path", "x.txt", *cmd[1:], code=1)
             assert e["code"] == "conflict", (cmd, e)
+        # A conflicted file's name is read whole, spaces and all.
+        u = files_of(c)
+        assert (u["my file.txt"]["status"], u["my file.txt"]["conflict"]) == ("U", True), sorted(u)
+        assert rift("stage", "--root", c, "--path", "my file.txt", code=1)["code"] == "conflict"
         # No commit yet: unstaging leaves the file new to git.
         i = review_repo("initial")
         write(f"{i}/a.txt", "a\nb\n")
@@ -1081,7 +1212,7 @@ try:
         write(f"{plain}/a.txt", "a\n")
         assert rift("stage", "--root", plain, "--path", "a.txt", code=1)["code"] == "not_a_repo"
 
-    ok("stage: whole files (changed, deleted, renamed, new, binary, intent to add), unstaged and undone; conflicts and plain folders refused", check_stage_files)
+    ok("stage: whole files (changed, deleted, renamed, new, binary, intent to add), unstaged and undone; a link whole only; conflicts and plain folders refused", check_stage_files)
 
     def check_discard_lines():
         r = review_repo("away")
@@ -1119,6 +1250,22 @@ try:
         assert not os.path.exists(f"{r}/new.sh")
         rift("undo", "--root", r, "--undo", gone["undo"])
         assert open(f"{r}/new.sh").read() == "#!/bin/sh\necho one\n" and os.stat(f"{r}/new.sh").st_mode & 0o111
+        # Every line of a new file picked: it goes, as it does whole.
+        write(f"{r}/two.txt", "a\nb\n")
+        out = rift("discard", "--root", r, "--path", "two.txt", "--lines", "+1:2")
+        assert out["files"] == ["two.txt"] and not os.path.exists(f"{r}/two.txt"), out
+        rift("undo", "--root", r, "--undo", out["undo"])
+        assert open(f"{r}/two.txt").read() == "a\nb\n"
+        os.remove(f"{r}/two.txt")
+        # Added with git add -N: it goes whole, from the index too, and comes back as it was.
+        write(f"{r}/ita.txt", "x\n")
+        git(r, "add", "-N", "ita.txt")
+        out = rift("discard", "--root", r, "--path", "ita.txt")
+        assert out["files"] == ["ita.txt"] and not os.path.exists(f"{r}/ita.txt"), out
+        assert git(r, "status", "--porcelain=v1", "--", "ita.txt") == "", git(r, "status", "--porcelain=v1")
+        rift("undo", "--root", r, "--undo", out["undo"])
+        assert open(f"{r}/ita.txt").read() == "x\n"
+        assert git(r, "status", "--porcelain=v2", "--", "ita.txt").startswith("1 .A "), "intent to add again"
         # A file deleted from the disk comes back from the index.
         os.remove(f"{r}/a.txt")
         rift("discard", "--root", r, "--path", "a.txt")
@@ -1135,6 +1282,10 @@ try:
             fh.write(b"caf\xe9\nna\xefve\n")
         with open(f"{r}/end.txt", "wb") as fh:
             fh.write(b"x\ny")
+        with open(f"{r}/tail.txt", "wb") as fh:
+            fh.write(b"a\nb\n")
+        with open(f"{r}/open.txt", "wb") as fh:
+            fh.write(b"1\n2\nx")
         git(r, "add", "-A")
         git(r, "commit", "-qm", "first")
         with open(f"{r}/crlf.txt", "wb") as fh:
@@ -1153,6 +1304,17 @@ try:
         rift("discard", "--root", r, "--path", "latin.txt", "--lines", "+3")
         with open(f"{r}/latin.txt", "rb") as fh:
             assert fh.read() == b"CAF\xc9\nna\xefve\n"
+        # A new last line with no newline, staged alone: the index's copy has none either.
+        with open(f"{r}/tail.txt", "wb") as fh:
+            fh.write(b"A\nb\nc")
+        rift("stage", "--root", r, "--path", "tail.txt", "--lines", "+3")
+        assert cached(r, "tail.txt") == b"a\nb\nc", cached(r, "tail.txt")
+        # A last line with no newline, thrown away from its change: it comes back without one.
+        with open(f"{r}/open.txt", "wb") as fh:
+            fh.write(b"ONE\n2\nX\n")
+        rift("discard", "--root", r, "--path", "open.txt", "--lines", "-3,+3")
+        with open(f"{r}/open.txt", "rb") as fh:
+            assert fh.read() == b"ONE\n2\nx"
 
     ok("stage and discard keep a file's bytes: CRLF, not UTF-8, no newline at the end", check_odd_bytes)
 
@@ -1168,6 +1330,7 @@ try:
         assert got("--find", "todo") == [("app.ts", [2, 2], "console.log(a); // TODO take out"),
                                          ("app.ts", [3, 3], "const b = 2; // todo too")], got("--find", "todo")
         assert [x[1] for x in got("--find", "TODO")] == [[2, 2]]
+        assert got("--find", "Todo") == [], "one capital letter is enough to match case"
         assert got("--find", "unwrap") == [("new.rs", [2, 2], "let x = y.unwrap();")], "a file nobody added yet counts"
         out = rift("grep", "--root", r, "--find", "todo")
         assert out["kind"] == "places" and out["what"] == "\u201ctodo\u201d" and out["more"] is False, out
@@ -1179,8 +1342,15 @@ try:
         assert [x[1] for x in got("--find", "todo", "--source", "show", "--rev", "HEAD")] == [[2, 2], [3, 3]]
         assert rift("grep", "--root", r, code=1)["code"] == "bad_args"
         assert rift("grep", "--root", r, "--find", "", code=1)["code"] == "bad_args"
+        # Only what the changes add: a line they take out isn't found.
+        write(f"{r}/app.ts", "const a = 1; // TODO old, already committed\nconst b = 2; // todo too\n")
+        assert got("--find", "take out") == [], got("--find", "take out")
+        # 1000 places at most, and it says there were more.
+        write(f"{r}/many.txt", "".join(f"hit {i}\n" for i in range(1001)))
+        out = rift("grep", "--root", r, "--find", "hit")
+        assert (len(out["places"]), out["more"]) == (1000, True), (len(out["places"]), out["more"])
 
-    ok("grep: the added lines that have some text (smart case), in what's compared, new files too", check_grep)
+    ok("grep: the added lines that have some text (smart case), in what's compared, new files too, 1000 at most", check_grep)
 
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")

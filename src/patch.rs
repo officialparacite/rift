@@ -95,7 +95,7 @@ fn section(file: &str, swaps: &[Swap]) -> String {
 /// A path as git writes it in a patch: `a/src/x.rs`, or in quotes with C
 /// escapes when it has a character a patch line can't carry as it is (a
 /// tab, a newline, a quote, a backslash), which git apply reads back.
-fn quoted(side: &str, path: &str) -> String {
+pub(crate) fn quoted(side: &str, path: &str) -> String {
     if !path.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
         return format!("{side}{path}");
     }
@@ -225,7 +225,9 @@ fn swap(root: &Path, place: &Place, new: &str) -> Result<Swap> {
     // The same lines with their endings, for the patch: git only takes away
     // a line that is exactly what the file has.
     let raw: Vec<&str> = text.split_inclusive('\n').collect();
-    if place.first as usize > lines.len() {
+    // Past the file's end, a place with code may still have moved up (it's
+    // found by its text below); one with none has only its numbers.
+    if place.code.is_empty() && place.first as usize > lines.len() {
         return Err(Error::new(
             Code::BadMessage,
             format!("{} has {} lines, so line {} isn't there", place.file, lines.len(), place.first),
@@ -760,7 +762,7 @@ pub fn apply(dir: &Path, patch: &str, reverse: bool, check: bool) -> Result<Out>
 /// A patch in a file of its own, for git apply to read.
 pub fn write_temp(patch: &str) -> Result<PathBuf> {
     let dir = keep_dir()?;
-    let name = format!("patch-{}-{}.diff", std::process::id(), now());
+    let name = format!("patch-{}.diff", unique());
     let file = dir.join(name);
     std::fs::write(&file, patch).map_err(|e| crate::err::io("can't write the patch", e))?;
     Ok(file)
@@ -773,10 +775,18 @@ fn now() -> u128 {
         .unwrap_or(0)
 }
 
+/// A name no other file of this run has: the process, the time, and a
+/// count, so two made in the same microsecond (two threads) still differ.
+pub(crate) fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{}-{n}", std::process::id(), now())
+}
+
 /// Keeps a patch, so the change it made can be undone. The path comes back.
 pub fn remember(patch: &str) -> Result<PathBuf> {
     let dir = keep_dir()?;
-    let file = dir.join(format!("undo-{}-{}.diff", std::process::id(), now()));
+    let file = dir.join(format!("undo-{}.diff", unique()));
     std::fs::write(&file, patch).map_err(|e| crate::err::io("can't write the undo", e))?;
     Ok(file)
 }
@@ -958,7 +968,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
 
     fn tempdir() -> PathBuf {
         let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-        let dir = Path::new(&base).join(format!("rift-test-{}-{}", std::process::id(), now()));
+        let dir = Path::new(&base).join(format!("rift-test-{}", unique()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -971,7 +981,7 @@ mod moved {
 
     fn dir_with(text: &str) -> PathBuf {
         let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-        let dir = Path::new(&base).join(format!("rift-moved-{}-{}", std::process::id(), now()));
+        let dir = Path::new(&base).join(format!("rift-moved-{}", unique()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), text).unwrap();
         dir
@@ -1013,6 +1023,20 @@ mod moved {
     }
 
     #[test]
+    fn code_that_moved_up_past_the_files_old_end_is_found_too() {
+        // The message says line 5, but the file has only 2 lines now: its
+        // code is found by its text, as anywhere else.
+        let dir = dir_with("x\ny\n");
+        let p = of(&dir, &place(5, 5, "y", "Y")).unwrap();
+        assert!(p.contains("@@ -2,1 +2,1 @@\n-y\n+Y\n"), "{}", p);
+        // With no code to find it by, only its numbers say: it isn't there.
+        let e = of(&dir, &place(5, 5, "", "Y")).unwrap_err();
+        assert_eq!(e.code, Code::BadMessage);
+        assert!(e.message.contains("has 2 lines, so line 5 isn't there"), "{}", e.message);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_block_of_several_lines_moves_as_one() {
         let dir = dir_with("header\none\ntwo\nthree\n");
         let p = of(&dir, &place(1, 2, "two\nthree", "TWO\nTHREE")).unwrap();
@@ -1036,7 +1060,7 @@ mod many {
 
     fn dir_with(files: &[(&str, &str)]) -> PathBuf {
         let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-        let dir = Path::new(&base).join(format!("rift-many-{}-{}", std::process::id(), now()));
+        let dir = Path::new(&base).join(format!("rift-many-{}", unique()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, text) in files {
             std::fs::write(dir.join(name), text).unwrap();
@@ -1154,6 +1178,16 @@ mod many {
     }
 
     #[test]
+    fn a_crlf_file_with_no_last_newline_keeps_both() {
+        // Its last line has no ending to copy, so the file's other lines say
+        // how the new ones end, and the last one still has none.
+        let dir = dir_with(&[("w.txt", "one\r\ntwo\r\nthree")]);
+        let now = applied(&dir, vec![at("w.txt", 3, 3, "three", "THREE\nFOUR")], "w.txt");
+        assert_eq!(now, "one\r\ntwo\r\nTHREE\r\nFOUR");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn an_odd_name_is_quoted_and_read_back() {
         for name in ["x y.txt", "tab\there.txt", "quote\"d.txt", "back\\slash.txt", "na\u{ef}ve.txt", "bell\u{7}.txt"] {
             let dir = dir_with(&[(name, "one\ntwo\n")]);
@@ -1178,6 +1212,11 @@ mod many {
         assert_eq!(git_name("a/old name b/new name"), "new name");
         assert_eq!(git_name("\"a/t\\tb\" \"b/t\\tb\""), "t\tb");
         assert_eq!(git_name("a/x \"b/q\\\"\""), "q\"");
+        // A folder whose name ends in " b" puts " b/" inside the path: the two
+        // halves naming one file still say which, as git's own diff has it.
+        assert_eq!(git_name("a/my b/file.txt b/my b/file.txt"), "my b/file.txt");
+        let spaced = "diff --git a/my b/file.txt b/my b/file.txt\n--- a/my b/file.txt\t\n+++ b/my b/file.txt\t\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(files_in(spaced), vec!["my b/file.txt".to_string()]);
         // A binary file with a space in its name has no --- or +++ to say it.
         let bin = "diff --git a/my img.png b/my img.png\nindex 1..2 100644\nBinary files a/my img.png and b/my img.png differ\n";
         assert_eq!(files_in(bin), vec!["my img.png".to_string()]);
@@ -1204,6 +1243,11 @@ mod many {
                    diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\
                    \\ No newline at end of file\n-- \n2.39.0\n\n";
         assert_eq!(recount(git), git);
+        // A signature whose trailing space was trimmed away (some mailers do)
+        // is still a signature, not a removed line.
+        let trimmed = git.replace("\n-- \n", "\n--\n");
+        assert!(trimmed.contains("\n--\n2.39.0\n"), "{trimmed}");
+        assert_eq!(recount(&trimmed), trimmed);
         let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n\n";
         assert_eq!(recount(plain), plain, "a blank line at the end is nobody's line");
         let deep = "--- a/notes.diff\n+++ b/notes.diff\n@@ -1,2 +1,2 @@\n--- a/x\n-++ b/x\n+--- a/y\n+++++ b/y\n";
