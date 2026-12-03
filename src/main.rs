@@ -26,11 +26,14 @@ mod review;
 mod run;
 mod scan;
 mod syntax;
+mod timing;
 
 use err::{Code, Error, Result};
-use scan::{File, Repo, Source};
+use run::need;
+use scan::{File, Look, Repo, Source};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Lines of one file's diff at most, so a 40 000-line change can't fill the
@@ -42,6 +45,7 @@ const MAX_COLS: usize = 2000;
 const MAX_COLOR: usize = 2 << 20;
 
 fn main() {
+    timing::mark("start");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flags = Flags::parse(&args);
     // JSON unless a person is looking: a terminal gets the readable form.
@@ -50,9 +54,11 @@ fn main() {
         Err(_) => !std::io::stdout().is_terminal(),
     };
     let out = flags.and_then(work);
+    timing::mark("answer ready");
     match out {
         Ok(value) => {
             println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
+            timing::mark("written");
         }
         Err(e) => {
             if as_json {
@@ -290,10 +296,9 @@ fn do_scan(f: &Flags) -> Result<Value> {
         return Err(Error::new(Code::BadArgs, "--root says which folder to read")
             .help("one --root per space; they are read in order"));
     }
-    let mut roots = Vec::new();
-    for given in &f.roots {
-        roots.push(scan_one(given, &f.source));
-    }
+    // Every folder at once: each is its own repository, so none waits.
+    let source = &f.source;
+    let roots = run::each(f.roots.iter().map(|given| move || scan_one(given, source)).collect());
     Ok(json!({ "rift": 1, "kind": "scan", "roots": roots }))
 }
 
@@ -322,7 +327,7 @@ fn scan_one(given: &str, source: &Source) -> Value {
 
 fn scan_try(given: &str, source: &Source) -> Result<Value> {
     let dir = run::folder(given)?;
-    let Some(repo) = scan::repo_at(&dir)? else {
+    let Some(look) = scan::look(&dir, source)? else {
         return Ok(json!({
             "root": dir.display().to_string(),
             "ok": true,
@@ -334,14 +339,7 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
             "error": Value::Null,
         }));
     };
-    let (files, commit) = match source {
-        Source::Diff => (scan::worktree_files(&repo)?, None),
-        Source::Todo => (scan::todo_files(&repo)?, None),
-        Source::Show(rev) => {
-            let c = scan::commit_of(&repo, rev)?;
-            (scan::commit_files(&repo, rev)?, Some(c))
-        }
-    };
+    let Look { repo, files, commit, .. } = look;
     let add: u32 = files.iter().map(|f| f.add).sum();
     let del: u32 = files.iter().map(|f| f.del).sum();
     Ok(json!({
@@ -402,44 +400,173 @@ fn do_diff(f: &Flags) -> Result<Value> {
         .clone()
         .ok_or_else(|| Error::new(Code::BadArgs, "--path says which file's diff to read"))?;
     let dir = run::folder(&f.root()?)?;
-    let repo = scan::repo_at(&dir)?.ok_or_else(|| {
-        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
-            .help("in a folder that isn't a repository, changes come in through Rift itself")
-    })?;
-    let file = changed_file(&repo, &f.source, &path)?;
-    let text = scan::file_diff(&repo, &f.source, &file, f.context)?;
-    // Since the last commit, each changed line says whether it's reviewed
-    // (staged); what's left to review isn't, by what it is; a commit is done.
-    let flags = match &f.source {
-        Source::Diff => Some(review::flags(&repo, &file)?),
-        _ => None,
+    let source = &f.source;
+    let is_show = matches!(source, Source::Show(_));
+    // Besides the listing, one file needs its diff, (since the last commit)
+    // the two review diffs its lines' flags come from, and the versions git
+    // has for the colours. All of it starts at once, guessed for a file that
+    // isn't a rename; a rename's reads run again below with its old name.
+    let lit = scan::literal(&path);
+    let more = |base: &str| -> Vec<Vec<String>> {
+        let mut v = vec![scan::file_diff_args(source, base, &path, None, f.context)];
+        if matches!(source, Source::Diff) {
+            v.push(review::diff_args("A", base, &[lit.as_str()]));
+            v.push(review::diff_args("B", base, &[lit.as_str()]));
+        }
+        if f.syntax {
+            let (old, new) = scan::version_args(source, base, &path, &path);
+            v.extend(old);
+            v.extend(new);
+        }
+        v
     };
-    let hunks = diff::parse(&text);
-    // The colours come from the file as a whole, not from the diff: a quote
-    // or a comment that opened higher up decides what the lines below are.
-    let (old_text, new_text) = if f.syntax {
-        scan::versions(&repo, &f.source, &file)
-    } else {
-        (None, None)
-    };
-    let old_spans = old_text
-        .as_deref()
-        .and_then(|t| syntax::highlight(file.old_path.as_deref().unwrap_or(&file.path), t, MAX_COLOR));
-    let new_spans = new_text.as_deref().and_then(|t| syntax::highlight(&file.path, t, MAX_COLOR));
-    let language = syntax::language(&file.path);
+    // The file as it is now needs no git at all: it is read and coloured
+    // while git answers (right when the folder is the top; checked below),
+    // and the colouring stops at the last line the diff turns out to need.
+    let limit = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let until = |n: usize| n >= limit.load(std::sync::atomic::Ordering::Relaxed);
+    std::thread::scope(|s| -> Result<Value> {
+        let _stop = Stop(&limit);
+        let early = s.spawn(|| {
+            if !f.syntax || is_show {
+                return None;
+            }
+            let text = std::fs::read(dir.join(&path)).ok().and_then(scan::text_of)?;
+            let spans = syntax::highlight_until(&path, &text, MAX_COLOR, &until);
+            Some((text, spans))
+        });
+        let (look, mut outs) = scan::look_with(&dir, source, &more)?.ok_or_else(|| {
+            Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display()))
+                .help("in a folder that isn't a repository, changes come in through Rift itself")
+        })?;
+        let repo = &look.repo;
+        let top = &repo.top;
+        let file = changed_file(&look, source, &path)?;
+        let old_name = file.old_path.as_deref().unwrap_or(&file.path);
+        // A rename: its diff, its A and its old version are read by both names.
+        if let Some(old) = &file.old_path {
+            let mut b = run::Batch::new();
+            b.add(top, &scan::file_diff_args(source, &repo.base, &path, Some(old), f.context));
+            if matches!(source, Source::Diff) {
+                let paths = review::flag_paths(&file);
+                b.add(top, &review::diff_args("A", &repo.base, &paths.iter().map(String::as_str).collect::<Vec<_>>()));
+            }
+            let old_version = f.syntax.then(|| scan::version_args(source, &repo.base, &path, old).0).flatten();
+            if let Some(args) = &old_version {
+                b.add(top, args);
+            }
+            let mut again = b.run().into_iter();
+            outs[0] = again.next().unwrap();
+            if matches!(source, Source::Diff) {
+                outs[1] = again.next().unwrap();
+            }
+            if old_version.is_some() {
+                let at = if matches!(source, Source::Diff) { 3 } else { 1 };
+                outs[at] = again.next().unwrap();
+            }
+        }
+        let mut outs = outs.into_iter();
+        let mut next = || outs.next().expect("every read answers");
+        // The diff itself. An untracked file isn't in the repository at all,
+        // so git has nothing to compare: its own text is the whole change.
+        let diff_out = next();
+        let text = if file.untracked {
+            scan::added_whole(&top.join(&file.path), &file.path)
+        } else {
+            need(diff_out?, if is_show { "git show" } else { "git diff" }, top)?.text()
+        };
+        // Since the last commit, each changed line says whether it's reviewed
+        // (staged); what's left to review isn't, by what it is; a commit is done.
+        let flags = match source {
+            Source::Diff => {
+                let (a, b) = (next(), next());
+                Some(if file.untracked {
+                    review::flags(&file, &[], &[])
+                } else {
+                    let a = need(a?, "git diff", top)?;
+                    let b = need(b?, "git diff", top)?;
+                    review::flags(&file, &a.out, &b.out)
+                })
+            }
+            _ => None,
+        };
+        let hunks = diff::parse(&text);
+        // The last line of each version the hunks name: the colours of what
+        // comes after are never asked for.
+        let (old_last, new_last) = hunks.iter().flat_map(|h| h.lines.iter()).fold((0usize, 0usize), |(o, n), l| {
+            (o.max(l.old.unwrap_or(0) as usize), n.max(l.new.unwrap_or(0) as usize))
+        });
+        limit.store(new_last, std::sync::atomic::Ordering::Relaxed);
+        let early = early.join().expect("the colouring panicked");
+        // The colours come from the file as a whole, not from the diff: a quote
+        // or a comment that opened higher up decides what the lines below are.
+        // Either version can be missing (a file just added, or just deleted).
+        let (has_old, has_new) = scan::has_versions(repo, source, &file);
+        let (old_text, new_text, early_spans) = if f.syntax {
+            let old_out = next();
+            let old_text = if has_old { scan::shown(old_out) } else { None };
+            let (new_text, early_spans) = match (source, early) {
+                (Source::Show(_), _) => {
+                    let out = next();
+                    (if has_new { scan::shown(out) } else { None }, None)
+                }
+                (_, Some((text, spans))) if top == &dir => (if has_new { Some(text) } else { None }, spans),
+                _ => (if has_new { std::fs::read(top.join(&file.path)).ok().and_then(scan::text_of) } else { None }, None),
+            };
+            (old_text, new_text, early_spans)
+        } else {
+            (None, None, None)
+        };
+        let (old_spans, new_spans) = std::thread::scope(|s| {
+            let old = s.spawn(|| old_text.as_deref().and_then(|t| syntax::highlight_until(old_name, t, MAX_COLOR, &|n| n >= old_last)));
+            let new = match (early_spans, &new_text) {
+                (Some(spans), Some(_)) => Some(spans),
+                (_, Some(t)) => syntax::highlight_until(&file.path, t, MAX_COLOR, &|n| n >= new_last),
+                _ => None,
+            };
+            (old.join().expect("the colouring panicked"), new)
+        });
+        diff_json(f, &dir, &look, &file, &text, &hunks, flags.as_ref(), old_spans.as_ref(), new_spans.as_ref())
+    })
+}
 
+/// Tells a colouring that runs alongside to stop, when its answer went out
+/// of use (an error on the way), so nobody waits for colours nobody wants.
+struct Stop<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `rift diff`'s answer, from everything read.
+#[allow(clippy::too_many_arguments)]
+fn diff_json(
+    f: &Flags,
+    dir: &Path,
+    look: &Look,
+    file: &File,
+    text: &str,
+    hunks: &[diff::Hunk],
+    flags: Option<&review::Flags>,
+    old_spans: Option<&Vec<Vec<syntax::Span>>>,
+    new_spans: Option<&Vec<Vec<syntax::Span>>>,
+) -> Result<Value> {
+    let source = &f.source;
+    let language = syntax::language(&file.path);
     let mut out_hunks = Vec::new();
     let mut budget = MAX_LINES;
     let mut truncated = false;
-    for h in &hunks {
+    for h in hunks {
         if budget == 0 {
             truncated = true;
             break;
         }
         let before = budget;
-        let mut lines = lines_json(h, f, old_spans.as_ref(), new_spans.as_ref(), &mut budget);
+        let mut lines = lines_json(h, f, old_spans, new_spans, &mut budget);
         for (l, raw) in lines.iter_mut().zip(h.lines.iter()) {
-            l["reviewed"] = match (&f.source, &flags) {
+            l["reviewed"] = match (source, flags) {
                 (Source::Diff, Some(fl)) => fl.reviewed(raw.kind, raw.old, raw.new).map(Value::from).unwrap_or(Value::Null),
                 (Source::Todo, _) if raw.kind == '+' || raw.kind == '-' => Value::from(false),
                 _ => Value::Null,
@@ -462,9 +589,9 @@ fn do_diff(f: &Flags) -> Result<Value> {
         "rift": 1,
         "kind": "diff",
         "root": dir.display().to_string(),
-        "repo": repo_json(&repo),
-        "source": source_json(&f.source),
-        "file": file_json(&file),
+        "repo": repo_json(&look.repo),
+        "source": source_json(source),
+        "file": file_json(file),
         "language": language,
         // Binary as git says it (numstat's "-", or its "Binary files differ"),
         // so an empty new file is an empty file, not a binary one.
@@ -479,18 +606,8 @@ fn do_diff(f: &Flags) -> Result<Value> {
 }
 
 /// FILE as SOURCE has it among the changed files, or why it isn't one.
-fn changed_file(repo: &Repo, source: &Source, path: &str) -> Result<File> {
-    let files = match source {
-        Source::Diff => scan::worktree_files(repo)?,
-        Source::Todo => scan::todo_files(repo)?,
-        Source::Show(rev) => {
-            // Asked about a commit that isn't there, say that, rather than
-            // passing git's own usage line on.
-            scan::commit_of(repo, rev)?;
-            scan::commit_files(repo, rev)?
-        }
-    };
-    files.into_iter().find(|x| x.path == path).ok_or_else(|| {
+fn changed_file(look: &Look, source: &Source, path: &str) -> Result<File> {
+    look.files.iter().find(|x| x.path == path).cloned().ok_or_else(|| {
         Error::new(
             Code::NoSuchFile,
             match source {
@@ -499,7 +616,7 @@ fn changed_file(repo: &Repo, source: &Source, path: &str) -> Result<File> {
             },
         )
         .help("rift scan lists the files that did")
-        .at(repo.top.display().to_string())
+        .at(look.repo.top.display().to_string())
     })
 }
 
@@ -615,10 +732,8 @@ fn do_check(f: &Flags) -> Result<Value> {
 /// folder is in one (git writes paths from there, and so does `rift scan`),
 /// else the folder itself, since a change can land in a folder that isn't a
 /// repository too (git apply works there, like patch).
-fn base_of(dir: &std::path::Path) -> Result<(std::path::PathBuf, Option<Repo>)> {
-    let repo = scan::repo_at(dir)?;
-    let base = repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| dir.to_path_buf());
-    Ok((base, repo))
+fn base_of(dir: &Path) -> Result<PathBuf> {
+    Ok(scan::top_of(dir)?.unwrap_or_else(|| dir.to_path_buf()))
 }
 
 fn read_file(path: &str) -> Result<String> {
@@ -658,7 +773,7 @@ fn place_json(base: &std::path::Path, p: &proto::Place) -> Value {
 /// its places, for the panel to open.
 fn do_patch(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
-    let (base, _) = base_of(&dir)?;
+    let base = base_of(&dir)?;
     // What the message says about itself: who it is from, what it is for, and
     // where each of its places is now, with any remark on it. The panel shows
     // these above the diff, and keeps none of them.
@@ -758,7 +873,7 @@ fn file_patch(text: &str, path: &str, f: &Flags) -> Value {
 /// that isn't one, in the folder itself.
 fn do_apply(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
-    let (base, _) = base_of(&dir)?;
+    let base = base_of(&dir)?;
     let whole = if let Some(path) = &f.patch {
         read_file(path)?
     } else {
@@ -781,11 +896,13 @@ fn do_apply(f: &Flags) -> Result<Value> {
         )
         .help("rift patch lists the files a patch touches"));
     }
-    patch::apply(&base, &text, f.reverse, true)?;
     if f.check {
+        patch::apply(&base, &text, f.reverse, true)?;
         return Ok(json!({ "rift": 1, "kind": "applied", "checked": true, "root": base.display().to_string(),
             "files": patch::files_in(&text), "undo": Value::Null, "error": Value::Null }));
     }
+    // git apply checks the whole patch before it writes a byte, so a run is
+    // all or nothing on its own: no separate --check first.
     patch::apply(&base, &text, f.reverse, false)?;
     // The patch itself is the undo: applied backwards, it puts everything
     // back exactly. It goes in /tmp, which a restart is allowed to forget.
@@ -812,12 +929,14 @@ fn do_propose(f: &Flags) -> Result<Value> {
         .clone()
         .ok_or_else(|| Error::new(Code::BadArgs, "--from says who the change is from")
             .help("a name a person will read: \"Kiro\", \"the formatter\""))?;
+    let repo = scan::repo_at(&dir)?;
     let text = match (&f.patch, &f.message) {
         (Some(path), _) => std::fs::read_to_string(path)
             .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")))?,
         (None, Some(_)) => {
             let (_, m) = message_of(f)?;
-            patch::of(&base_of(&dir)?.0, &m)?
+            let top = repo.as_ref().map(|r| r.top.clone()).unwrap_or_else(|| dir.clone());
+            patch::of(&top, &m)?
         }
         (None, None) => return Err(Error::new(Code::BadArgs, "--patch names the diff to send")
             .help("a unified diff; --message takes a rift message instead")),
@@ -825,7 +944,6 @@ fn do_propose(f: &Flags) -> Result<Value> {
     if text.trim().is_empty() {
         return Err(Error::new(Code::BadMessage, "that diff is empty").help("a unified diff, as git writes one"));
     }
-    let repo = scan::repo_at(&dir)?;
     let base = repo.as_ref().and_then(|r| r.head.clone());
     Ok(proto::change(&from, &dir.display().to_string(), f.note.as_deref(), base.as_deref(), &text))
 }
@@ -865,16 +983,20 @@ fn do_show(f: &Flags) -> Result<Value> {
     let path = f.path.clone().ok_or_else(|| Error::new(Code::BadArgs, "--path says which file to show"))?;
     inside(&path)?;
     let dir = run::folder(&f.root()?)?;
-    let (base, _) = base_of(&dir)?;
-    let full = base.join(&path);
-    if full.is_dir() {
-        return Err(Error::new(Code::NoSuchFile, format!("{path} is a folder")).at(base.display().to_string()));
-    }
-    let bytes = std::fs::read(&full).map_err(|e| {
-        Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")).at(base.display().to_string())
-    })?;
-    let binary = bytes.iter().take(8000).any(|&b| b == 0);
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // The file is read (and coloured) while git says where the top is: the
+    // right file already when the folder is the top, which it mostly is.
+    // Nothing after the last line shown is asked about, so nothing after it
+    // is coloured.
+    let last = match f.range()? {
+        Some((_, b)) => b.saturating_add(f.context) as usize,
+        None => MAX_LINES,
+    };
+    let (top, early) = std::thread::scope(|s| {
+        let early = s.spawn(|| file_now(&dir, &path, f, last));
+        (scan::top_of(&dir), early.join().expect("the colouring panicked"))
+    });
+    let base = top?.unwrap_or_else(|| dir.clone());
+    let (bytes, binary, text, spans) = if base == dir { early? } else { file_now(&base, &path, f, last)? };
     let all = if binary { Vec::new() } else { patch::split(&text) };
     let total = all.len() as u32;
     let (mut from, mut to) = match f.range()? {
@@ -897,7 +1019,7 @@ fn do_show(f: &Flags) -> Result<Value> {
         from = 0;
         to = 0;
     }
-    let spans = if f.syntax && !binary { syntax::highlight(&path, &text, MAX_COLOR) } else { None };
+    drop(bytes);
     let mut hunks = Vec::new();
     if total > 0 {
         let len = to - from + 1;
@@ -941,6 +1063,23 @@ fn do_show(f: &Flags) -> Result<Value> {
     }))
 }
 
+/// PATH under BASE as it is now: its bytes, whether it's binary, its text,
+/// and its colours (when asked for, and it's text) up to line LAST.
+#[allow(clippy::type_complexity)]
+fn file_now(base: &Path, path: &str, f: &Flags, last: usize) -> Result<(Vec<u8>, bool, String, Option<Vec<Vec<syntax::Span>>>)> {
+    let full = base.join(path);
+    if full.is_dir() {
+        return Err(Error::new(Code::NoSuchFile, format!("{path} is a folder")).at(base.display().to_string()));
+    }
+    let bytes = std::fs::read(&full).map_err(|e| {
+        Error::new(Code::NoSuchFile, format!("can't read {path}: {e}")).at(base.display().to_string())
+    })?;
+    let binary = bytes.iter().take(8000).any(|&b| b == 0);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let spans = if f.syntax && !binary { syntax::highlight_until(path, &text, MAX_COLOR, &|n| n >= last) } else { None };
+    Ok((bytes, binary, text, spans))
+}
+
 /// The places a piece of text names, the way agents and tools write them:
 /// `src/app.ts:12`, `src/app.ts:12-20`, `src/app.ts:12:5`, or a link's
 /// `src/app.ts#L12-L20`. A place is kept only when that file is in one of
@@ -953,12 +1092,20 @@ fn do_places(f: &Flags) -> Result<Value> {
     if f.roots.is_empty() {
         return Err(Error::new(Code::BadArgs, "--root says which folder the places are in"));
     }
-    let mut bases = Vec::new();
-    for r in &f.roots {
-        let dir = run::folder(r)?;
-        let (base, _) = base_of(&dir)?;
-        bases.push((dir, base));
-    }
+    // Every folder's top at once.
+    let found = run::each(
+        f.roots
+            .iter()
+            .map(|r| {
+                move || -> Result<(PathBuf, PathBuf)> {
+                    let dir = run::folder(r)?;
+                    let base = base_of(&dir)?;
+                    Ok((dir, base))
+                }
+            })
+            .collect(),
+    );
+    let bases = found.into_iter().collect::<Result<Vec<_>>>()?;
     let mut out: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
@@ -1166,7 +1313,7 @@ mod tests {
 // ---------------------------------------------------------------- reviewed is staged
 
 /// The repository FLAGS' --root is in, or why it has to be one.
-fn repo_of(f: &Flags, why: &str) -> Result<(Repo, std::path::PathBuf)> {
+fn repo_of(f: &Flags, why: &str) -> Result<(Repo, PathBuf)> {
     let dir = run::folder(&f.root()?)?;
     let repo = scan::repo_at(&dir)?.ok_or_else(|| {
         Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display())).help(why.to_string())
@@ -1174,21 +1321,31 @@ fn repo_of(f: &Flags, why: &str) -> Result<(Repo, std::path::PathBuf)> {
     Ok((repo, dir))
 }
 
+/// The repository FLAGS' --root is in and what its source lists, or why it
+/// has to be in one.
+fn look_of(f: &Flags, why: &str) -> Result<Look> {
+    let dir = run::folder(&f.root()?)?;
+    scan::look(&dir, &f.source)?.ok_or_else(|| {
+        Error::new(Code::NotARepo, format!("{} isn't in a git repository", dir.display())).help(why.to_string())
+    })
+}
+
 /// The files each --path names, as the source lists them.
-fn picked_files(f: &Flags, repo: &Repo) -> Result<Vec<File>> {
+fn picked_files(f: &Flags, look: &Look) -> Result<Vec<File>> {
     if f.paths.is_empty() {
         return Err(Error::new(Code::BadArgs, "--path says which file").help("one --path per file; --lines with one of them"));
     }
     let mut out: Vec<File> = Vec::new();
     // todo shows no rename (it's the index against the files), but a
-    // renamed file is staged and unstaged by both its names, as in diff.
+    // renamed file is staged and unstaged by both its names, as in diff:
+    // the status the listing came from still says which.
     let mut renames: Option<Vec<File>> = None;
     for p in &f.paths {
         inside(p)?;
-        let mut file = changed_file(repo, &f.source, p)?;
+        let mut file = changed_file(look, &f.source, p)?;
         if matches!(f.source, Source::Todo) && file.old_path.is_none() {
             if renames.is_none() {
-                renames = Some(scan::worktree_files(repo)?);
+                renames = Some(scan::status_files(&look.status));
             }
             file.old_path = renames.iter().flatten().find(|x| x.path == file.path).and_then(|x| x.old_path.clone());
         }
@@ -1206,10 +1363,11 @@ fn picked_files(f: &Flags, repo: &Repo) -> Result<Vec<File>> {
 /// Reviewed: the files (or some lines of one, --lines) staged, or with
 /// --unstage the review taken back. What it replaced is kept, for `rift undo`.
 fn do_stage(f: &Flags) -> Result<Value> {
-    let (repo, dir) = repo_of(f, "reviewed is staged, so the folder has to be in a repository")?;
-    let files = picked_files(f, &repo)?;
+    let look = look_of(f, "reviewed is staged, so the folder has to be in a repository")?;
+    let files = picked_files(f, &look)?;
     let picks = f.lines.as_deref().map(review::picks).transpose()?;
-    let done = review::stage(&repo, &files, picks.as_deref(), &f.source, f.unstage)?;
+    let (repo, dir) = (&look.repo, &look.dir);
+    let done = review::stage(repo, &files, picks.as_deref(), &f.source, f.unstage)?;
     Ok(json!({
         "rift": 1,
         "kind": if f.unstage { "unstaged" } else { "staged" },
@@ -1223,10 +1381,11 @@ fn do_stage(f: &Flags) -> Result<Value> {
 /// What isn't reviewed yet, thrown away: the files' unstaged changes (a file
 /// nobody added goes), or some lines of one. Staged lines stay.
 fn do_discard(f: &Flags) -> Result<Value> {
-    let (repo, dir) = repo_of(f, "Rift throws away what git can bring back, so the folder has to be in a repository")?;
-    let files = picked_files(f, &repo)?;
+    let look = look_of(f, "Rift throws away what git can bring back, so the folder has to be in a repository")?;
+    let files = picked_files(f, &look)?;
     let picks = f.lines.as_deref().map(review::picks).transpose()?;
-    let done = review::discard(&repo, &files, picks.as_deref(), &f.source)?;
+    let (repo, dir) = (&look.repo, &look.dir);
+    let done = review::discard(repo, &files, picks.as_deref(), &f.source)?;
     Ok(json!({
         "rift": 1,
         "kind": "discarded",
@@ -1264,46 +1423,14 @@ fn do_grep(f: &Flags) -> Result<Value> {
     let exact = text.chars().any(char::is_uppercase);
     let want = if exact { text.clone() } else { text.to_lowercase() };
     let has = |line: &str| if exact { line.contains(&want) } else { line.to_lowercase().contains(&want) };
+    // What each folder's diff has, every folder at once; then in order, so
+    // the thousandth place is the same one whatever finished first.
+    let source = &f.source;
+    let looked = run::each(f.roots.iter().map(|given| move || grep_root(given, source, &has)).collect());
     let mut places = Vec::new();
     let mut more = false;
-    'roots: for given in &f.roots {
-        let dir = run::folder(given)?;
-        let Some(repo) = scan::repo_at(&dir)? else { continue };
-        let mut args: Vec<String> = match &f.source {
-            Source::Diff => vec!["diff".into(), repo.base.clone(), "-M".into()],
-            Source::Todo => vec!["diff".into()],
-            Source::Show(rev) => vec!["show".into(), "--format=".into(), "-M".into(), rev.clone()],
-        };
-        for a in ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"] {
-            args.push(a.into());
-        }
-        let out = run::need(run::git(&repo.top, &args)?, "git diff", &repo.top)?;
-        let mut found: Vec<(String, u32, String)> = Vec::new();
-        for (path, sides) in review::read(&out.out) {
-            for h in &sides.hunks {
-                for l in h.lines.iter().filter(|l| l.kind == b'+') {
-                    let line = String::from_utf8_lossy(&l.text);
-                    if has(&line) {
-                        found.push((path.clone(), l.new.unwrap_or(0), line.into_owned()));
-                    }
-                }
-            }
-        }
-        // A file nobody added yet: every line of it is added.
-        if !matches!(f.source, Source::Show(_)) {
-            for file in scan::worktree_files(&repo)?.iter().filter(|x| x.untracked && !x.binary) {
-                let Ok(bytes) = std::fs::read(repo.top.join(&file.path)) else { continue };
-                if bytes.len() > 4 << 20 || bytes.contains(&0) {
-                    continue;
-                }
-                for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
-                    if has(line) {
-                        found.push((file.path.clone(), i as u32 + 1, line.to_string()));
-                    }
-                }
-            }
-        }
-        found.sort();
+    'roots: for root in looked {
+        let Some((dir, top, found)) = root? else { continue };
         for (file, n, line) in found {
             if places.len() >= MAX_FOUND {
                 more = true;
@@ -1311,7 +1438,7 @@ fn do_grep(f: &Flags) -> Result<Value> {
             }
             places.push(json!({
                 "root": dir.display().to_string(),
-                "top": repo.top.display().to_string(),
+                "top": top.display().to_string(),
                 "file": file,
                 "lines": [n, n],
                 "note": line.trim().chars().take(200).collect::<String>(),
@@ -1326,4 +1453,52 @@ fn do_grep(f: &Flags) -> Result<Value> {
         "more": more,
         "error": Value::Null,
     }))
+}
+
+/// One folder's finds: the added lines of its diff (and of its files nobody
+/// added yet) that HAS says yes to, as (path, line, text), sorted. None for a
+/// folder that isn't in a repository.
+#[allow(clippy::type_complexity)]
+fn grep_root(given: &str, source: &Source, has: &dyn Fn(&str) -> bool) -> Result<Option<(PathBuf, PathBuf, Vec<(String, u32, String)>)>> {
+    let dir = run::folder(given)?;
+    let more = |base: &str| -> Vec<Vec<String>> {
+        let mut args: Vec<String> = match source {
+            Source::Diff => vec!["diff".into(), base.to_string(), "-M".into()],
+            Source::Todo => vec!["diff".into()],
+            Source::Show(rev) => vec!["show".into(), "--format=".into(), "-M".into(), rev.clone()],
+        };
+        for a in ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"] {
+            args.push(a.into());
+        }
+        vec![args]
+    };
+    let Some((repo, status, outs)) = scan::look_bare(&dir, &more)? else { return Ok(None) };
+    let out = need(outs.into_iter().next().expect("the diff answers")?, "git diff", &repo.top)?;
+    let mut found: Vec<(String, u32, String)> = Vec::new();
+    for (path, sides) in review::read(&out.out) {
+        for h in &sides.hunks {
+            for l in h.lines.iter().filter(|l| l.kind == b'+') {
+                let line = String::from_utf8_lossy(&l.text);
+                if has(&line) {
+                    found.push((path.clone(), l.new.unwrap_or(0), line.into_owned()));
+                }
+            }
+        }
+    }
+    // A file nobody added yet: every line of it is added.
+    if !matches!(source, Source::Show(_)) {
+        for file in scan::status_files(&status).iter().filter(|x| x.untracked) {
+            let Ok(bytes) = std::fs::read(repo.top.join(&file.path)) else { continue };
+            if bytes.len() > 4 << 20 || bytes.contains(&0) {
+                continue;
+            }
+            for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+                if has(line) {
+                    found.push((file.path.clone(), i as u32 + 1, line.to_string()));
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(Some((dir, repo.top.clone(), found)))
 }

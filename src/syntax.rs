@@ -84,7 +84,12 @@ fn extension(path: &str) -> Option<String> {
 
 fn syntaxes() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SET.get_or_init(|| {
+        let began = std::time::Instant::now();
+        let set = SyntaxSet::load_defaults_newlines();
+        crate::timing::took("syntax set loaded", began);
+        set
+    })
 }
 
 /// The language's name for a path ("Rust"), or None when nothing matches.
@@ -105,16 +110,30 @@ fn syntax_of(path: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
 /// Every line of `content`, each as the pieces that have a class. A line with
 /// nothing but plain text gets an empty list. None when the language is
 /// unknown or the file is too big to be worth colouring.
+#[cfg(test)]
 pub fn highlight(path: &str, content: &str, max_bytes: usize) -> Option<Vec<Vec<Span>>> {
+    highlight_until(path, content, max_bytes, &|_| false)
+}
+
+/// `highlight`, stopping once DONE says so, asked with the number of lines
+/// coloured so far: a diff only ever asks for lines up to its last hunk,
+/// and a line's colours depend on the lines above it alone, so the rest of
+/// a long file needn't be read. The lines left out have no entry.
+pub fn highlight_until(path: &str, content: &str, max_bytes: usize, done: &dyn Fn(usize) -> bool) -> Option<Vec<Vec<Span>>> {
     if content.len() > max_bytes {
         return None;
     }
     let ss = syntaxes();
     let syntax = syntax_of(path)?;
+    let began = std::time::Instant::now();
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
+    let mut known = Known::default();
     let mut out = Vec::new();
     for line in content.split_inclusive('\n') {
+        if done(out.len()) {
+            break;
+        }
         let ops = match state.parse_line(line, ss) {
             Ok(ops) => ops,
             // A line the grammar chokes on: that line has no colors, and the
@@ -124,14 +143,19 @@ pub fn highlight(path: &str, content: &str, max_bytes: usize) -> Option<Vec<Vec<
                 continue;
             }
         };
-        out.push(spans_of(line, &ops, &mut stack));
+        out.push(spans_of(line, &ops, &mut stack, &mut known));
     }
+    crate::timing::took(&format!("highlighted {path} ({} lines)", out.len()), began);
     Some(out)
 }
 
+/// What each scope seen so far means to us, so a scope's name is built and
+/// read once per file, not once per piece of every line.
+type Known = std::collections::HashMap<Scope, Option<Class>>;
+
 /// The scope stack walked across one line, turned into our few classes.
 /// `ops` are byte offsets into the line; the spans are character offsets.
-fn spans_of(line: &str, ops: &[(usize, ScopeStackOp)], stack: &mut ScopeStack) -> Vec<Span> {
+fn spans_of(line: &str, ops: &[(usize, ScopeStackOp)], stack: &mut ScopeStack, known: &mut Known) -> Vec<Span> {
     // Where each byte offset lands in characters, and the characters without
     // the line's own newline (the diff's text has none).
     let mut chars_at = Vec::with_capacity(line.len() + 1);
@@ -167,21 +191,21 @@ fn spans_of(line: &str, ops: &[(usize, ScopeStackOp)], stack: &mut ScopeStack) -
     for (i, op) in ops {
         let i = (*i).min(line.len());
         if i > last {
-            push(last, i, class_of(stack), &mut out);
+            push(last, i, class_of(stack, known), &mut out);
         }
         let _ = stack.apply(op);
         last = i;
     }
     if last < line.len() {
-        push(last, line.len(), class_of(stack), &mut out);
+        push(last, line.len(), class_of(stack, known), &mut out);
     }
     out
 }
 
 /// The innermost scope that means something to us.
-fn class_of(stack: &ScopeStack) -> Option<Class> {
+fn class_of(stack: &ScopeStack, known: &mut Known) -> Option<Class> {
     for scope in stack.as_slice().iter().rev() {
-        if let Some(c) = class_from(scope) {
+        if let Some(c) = *known.entry(*scope).or_insert_with(|| class_from(scope)) {
             return Some(c);
         }
     }
@@ -297,5 +321,16 @@ mod tests {
     fn an_unknown_language_or_a_huge_file_has_no_colours() {
         assert!(highlight("notes.zzz", "anything", 1 << 20).is_none());
         assert!(highlight("a.rs", "fn x() {}", 4).is_none());
+    }
+
+    #[test]
+    fn colouring_stops_where_it_is_told_and_the_lines_above_read_the_same() {
+        let text = "/* open\nstill a comment\n*/\nfn x() {}\nlet y = 1;\n";
+        let whole = highlight("a.rs", text, 1 << 20).unwrap();
+        let part = highlight_until("a.rs", text, 1 << 20, &|n| n >= 4).unwrap();
+        assert_eq!(part.len(), 4);
+        assert_eq!(part[..], whole[..4], "the same colours, line for line");
+        assert!(highlight_until("a.rs", text, 1 << 20, &|_| true).unwrap().is_empty(), "nothing asked for, nothing read");
+        assert_eq!(highlight_until("a.rs", text, 1 << 20, &|n| n >= 99).unwrap().len(), 5, "a limit past the end is the whole file");
     }
 }

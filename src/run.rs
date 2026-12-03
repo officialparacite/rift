@@ -3,7 +3,7 @@
 //! does (their config, their hooks, their worktrees).
 use crate::err::{Code, Error, Result};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Flags on every read: they stop git writing anything under .git. Without
@@ -90,7 +90,13 @@ pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Resul
 }
 
 fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {
-    match cmd.output() {
+    let began = std::time::Instant::now();
+    let out = cmd.output();
+    if crate::timing::on() {
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        crate::timing::took(&format!("git {}", args.join(" ")), began);
+    }
+    match out {
         Ok(o) => Ok(Out {
             code: o.status.code().unwrap_or(-1),
             out: o.stdout,
@@ -120,7 +126,7 @@ pub fn need(out: Out, what: &str, at: &Path) -> Result<Out> {
 
 /// The folder must be there and be a folder; its real path comes back, so
 /// every path Rift prints agrees (on macOS /tmp is really /private/tmp).
-pub fn folder(path: &str) -> Result<std::path::PathBuf> {
+pub fn folder(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
     if !p.exists() {
         return Err(Error::new(Code::NoFolder, format!("no such folder: {path}")));
@@ -129,4 +135,51 @@ pub fn folder(path: &str) -> Result<std::path::PathBuf> {
         return Err(Error::new(Code::NoFolder, format!("not a folder: {path}")));
     }
     p.canonicalize().map_err(|e| crate::err::io(&format!("can't read {path}"), e))
+}
+
+// ---------------------------------------------------------------- side by side
+
+/// Several git reads that don't depend on each other, run side by side: one
+/// thread each, and the answers in the order they were added. A scan's status
+/// and its diffs, a diff's text and the two versions it colours, the roots of
+/// one `rift scan`: none of them has to wait for the others.
+#[derive(Default)]
+pub struct Batch {
+    jobs: Vec<(PathBuf, Vec<String>)>,
+}
+
+impl Batch {
+    pub fn new() -> Self {
+        Batch::default()
+    }
+
+    /// Adds a read (with Rift's read flags) to run in CWD; the number that
+    /// comes back is its place in `run`'s answers.
+    pub fn add<S: AsRef<str>>(&mut self, cwd: &Path, args: &[S]) -> usize {
+        self.jobs.push((cwd.to_path_buf(), args.iter().map(|a| a.as_ref().to_string()).collect()));
+        self.jobs.len() - 1
+    }
+
+    /// Runs them all and waits for every one.
+    pub fn run(self) -> Vec<Result<Out>> {
+        let jobs = self.jobs;
+        if jobs.len() <= 1 {
+            return jobs.iter().map(|(cwd, args)| git(cwd, args)).collect();
+        }
+        std::thread::scope(|s| {
+            let handles: Vec<_> = jobs.iter().map(|(cwd, args)| s.spawn(move || git(cwd, args))).collect();
+            handles.into_iter().map(|h| h.join().expect("a git thread panicked")).collect()
+        })
+    }
+}
+
+/// Runs WORK side by side (one thread each), answers in order.
+pub fn each<T: Send, W: FnOnce() -> T + Send>(work: Vec<W>) -> Vec<T> {
+    if work.len() <= 1 {
+        return work.into_iter().map(|w| w()).collect();
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = work.into_iter().map(|w| s.spawn(w)).collect();
+        handles.into_iter().map(|h| h.join().expect("a thread panicked")).collect()
+    })
 }

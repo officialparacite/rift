@@ -6,8 +6,12 @@
 //! files, `git diff`, since reviewed is staged), and one commit's own change
 //! (`show`, the way `git show` and `hunk show` do). All of it comes straight
 //! out of git.
+//!
+//! Every git command that doesn't need another's answer runs side by side
+//! (`look`): where the top is, what the status says and the diffs the counts
+//! come from all start at once, so a scan costs about one git call, not six.
 use crate::err::{Code, Error, Result};
-use crate::run::{git, need};
+use crate::run::{git, need, Batch, Out};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -87,27 +91,41 @@ impl Source {
     }
 }
 
-/// The repository a folder is in, or None when it isn't in one. A folder
-/// outside a repository isn't an error: changes get there through Rift, and
-/// the panel says so.
-pub fn repo_at(dir: &Path) -> Result<Option<Repo>> {
-    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    if !top.ok() {
+/// `git rev-parse` for the top and the common dir in one go: each option
+/// prints its own line, and a folder that isn't in a repository fails on the
+/// first exactly as it would alone.
+const WHERE: &[&str] = &["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"];
+/// One `git status` for the head's line and the files: `--branch` adds the
+/// `# ` fields in front, `-uall` lists the files in a new folder, not just
+/// the folder.
+const STATUS: &[&str] = &["status", "--porcelain=v2", "--branch", "-z", "-uall"];
+
+/// The repository's top and its common dir from WHERE's answer; None when
+/// the folder isn't in a repository, which isn't an error: changes get into
+/// such a folder through Rift, and the panel says so.
+fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
+    let out = out?;
+    if !out.ok() {
         // "not a git repository", or on a folder of its own filesystem
         // (Linux's /tmp is one) "not a git repository (or any parent up to
         // mount point /tmp)" with "Stopping at filesystem boundary" under it:
         // either way, no repository, which isn't an error.
-        let all = top.err.to_lowercase();
+        let all = out.err.to_lowercase();
         if all.contains("not a git repository") || all.contains("stopping at filesystem boundary") {
             return Ok(None);
         }
-        let why = top.why();
+        let why = out.why();
         return Err(Error::new(Code::GitFailed, format!("git rev-parse: {why}")).at(dir.display().to_string()));
     }
-    let top = PathBuf::from(top.text().trim());
-    let common = need(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?, "git rev-parse", dir)?;
-    let common = common.text().trim().to_string();
-    let base = common.strip_suffix("/.git").unwrap_or(&common);
+    let text = out.text();
+    let mut lines = text.lines();
+    let top = PathBuf::from(lines.next().unwrap_or("").trim());
+    let common = lines.next().unwrap_or("").trim().to_string();
+    Ok(Some((top, common)))
+}
+
+fn repo_from(top: PathBuf, common: &str, status: &str) -> Repo {
+    let base = common.strip_suffix("/.git").unwrap_or(common);
     let name = Path::new(base)
         .file_name()
         .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
@@ -123,22 +141,40 @@ pub fn repo_at(dir: &Path) -> Result<Option<Repo>> {
         head: None,
         base: "HEAD".to_string(),
     };
-    let status = need(
-        git(dir, &["status", "--porcelain=v2", "--branch", "-z"])?,
-        "git status",
-        dir,
-    )?;
-    for field in status.text().split('\0') {
+    for field in status.split('\0') {
         head_line(field, &mut repo);
     }
-    // With no commit there is no HEAD to compare with, so everything is
-    // compared with the empty tree: then staged and unstaged changes both
-    // show, which is what "since the last commit" means in a new repository.
+    repo
+}
+
+/// The repository a folder is in, or None when it isn't in one.
+pub fn repo_at(dir: &Path) -> Result<Option<Repo>> {
+    let mut b = Batch::new();
+    b.add(dir, WHERE);
+    b.add(dir, STATUS);
+    let mut outs = b.run().into_iter();
+    let Some((top, common)) = where_of(outs.next().unwrap(), dir)? else { return Ok(None) };
+    let status = need(outs.next().unwrap()?, "git status", dir)?;
+    let mut repo = repo_from(top, &common, &status.text());
     if repo.initial {
-        let empty = need(git(dir, &["hash-object", "-t", "tree", "/dev/null"])?, "git hash-object", dir)?;
-        repo.base = empty.text().trim().to_string();
+        repo.base = empty_tree(dir)?;
     }
     Ok(Some(repo))
+}
+
+/// The top of the repository a folder is in (None outside one), from one
+/// `git rev-parse`: for the commands that only need to know where paths
+/// are from.
+pub fn top_of(dir: &Path) -> Result<Option<PathBuf>> {
+    Ok(where_of(git(dir, WHERE), dir)?.map(|(top, _)| top))
+}
+
+/// With no commit there is no HEAD to compare with, so everything is
+/// compared with the empty tree: then staged and unstaged changes both
+/// show, which is what "since the last commit" means in a new repository.
+fn empty_tree(dir: &Path) -> Result<String> {
+    let empty = need(git(dir, &["hash-object", "-t", "tree", "/dev/null"])?, "git hash-object", dir)?;
+    Ok(empty.text().trim().to_string())
 }
 
 fn head_line(field: &str, repo: &mut Repo) {
@@ -163,51 +199,181 @@ fn head_line(field: &str, repo: &mut Repo) {
     }
 }
 
-/// Everything not committed yet: staged, unstaged and untracked, with the
-/// lines added and removed for each, and how many of them are reviewed.
-pub fn worktree_files(repo: &Repo) -> Result<Vec<File>> {
-    let mut files = status_files(repo)?;
-    counts(repo, &mut files, &["diff", &repo.base, "-M", "--numstat", "-z"])?;
-    review_counts(repo, &mut files)?;
-    Ok(files)
+// ---------------------------------------------------------------- one look
+
+/// What one look at a folder learned: the repository it is in, the files
+/// SOURCE lists (as `rift scan` lists them) and, for a commit, the commit.
+pub struct Look {
+    pub dir: PathBuf,
+    pub repo: Repo,
+    pub files: Vec<File>,
+    pub commit: Option<Commit>,
+    /// The `git status` the files came from, for anything else that reads
+    /// it (the index entries a stage compares).
+    pub status: String,
 }
 
-/// What's left to review: the files with a change that isn't staged, with
-/// the lines that change adds and removes (and, as since the last commit,
-/// how much of each file is reviewed).
-pub fn todo_files(repo: &Repo) -> Result<Vec<File>> {
-    let mut files: Vec<File> = status_files(repo)?.into_iter().filter(|f| f.todo).collect();
-    // Left to review is the index against the files: no rename across them.
-    for f in &mut files {
-        f.old_path = None;
-        if f.status == 'R' {
-            f.status = 'M';
+/// More reads for `look` to run side by side with its own, from the
+/// repository's top against its base (`HEAD`, or the empty tree): a diff's
+/// own text, the versions it colours. `look` starts them at once, from the
+/// folder itself and against HEAD, which is the same command whenever the
+/// folder is the top and the repository has a commit; when it isn't, it runs
+/// them again from the top against the right base. So an answer is only
+/// ever git's answer to exactly the command the caller meant.
+pub type More<'a> = dyn Fn(&str) -> Vec<Vec<String>> + 'a;
+
+fn none(_: &str) -> Vec<Vec<String>> {
+    Vec::new()
+}
+
+/// Reads the folder's repository and what SOURCE lists; None when the folder
+/// isn't in a repository.
+pub fn look(dir: &Path, source: &Source) -> Result<Option<Look>> {
+    look_with(dir, source, &none).map(|o| o.map(|(l, _)| l))
+}
+
+/// `look`, with MORE's reads run alongside; their answers come back in
+/// MORE's order.
+pub fn look_with(dir: &Path, source: &Source, more: &More) -> Result<Option<(Look, Vec<Result<Out>>)>> {
+    let Some((repo, status, outs, listing)) = look_core(dir, Some(source), more)? else { return Ok(None) };
+    let (files, commit) = listing_of(source, &repo, &status, listing)?;
+    Ok(Some((Look { dir: dir.to_path_buf(), repo, files, commit, status }, outs)))
+}
+
+/// The repository alone (no file list), its status's text, and MORE's
+/// answers: for a read that wants the repository and one diff of its own.
+#[allow(clippy::type_complexity)]
+pub fn look_bare(dir: &Path, more: &More) -> Result<Option<(Repo, String, Vec<Result<Out>>)>> {
+    Ok(look_core(dir, None, more)?.map(|(repo, status, outs, _)| (repo, status, outs)))
+}
+
+/// Where the repository is, what its status says, the reads SOURCE's listing
+/// needs and MORE's, all started at once.
+#[allow(clippy::type_complexity)]
+fn look_core(dir: &Path, source: Option<&Source>, more: &More) -> Result<Option<(Repo, String, Vec<Result<Out>>, Vec<Result<Out>>)>> {
+    let mut b = Batch::new();
+    let at_where = b.add(dir, WHERE);
+    let at_status = b.add(dir, STATUS);
+    let listing = source.map(|s| listing_jobs(s, "HEAD")).unwrap_or_default();
+    let at_list: Vec<usize> = listing.iter().map(|args| b.add(dir, args)).collect();
+    let extra = more("HEAD");
+    let at_more: Vec<usize> = extra.iter().map(|args| b.add(dir, args)).collect();
+    let mut outs: Vec<Option<Result<Out>>> = b.run().into_iter().map(Some).collect();
+    let mut take = |i: usize| outs[i].take().expect("each answer is taken once");
+    // Where the repository is, and what its status says, in the order the
+    // reads would fail on their own.
+    let Some((top, common)) = where_of(take(at_where), dir)? else { return Ok(None) };
+    let status = need(take(at_status)?, "git status", dir)?.text();
+    let mut repo = repo_from(top, &common, &status);
+    if repo.initial {
+        repo.base = empty_tree(dir)?;
+    }
+    // The guess was right when the folder is the top (a pathspec and a
+    // `diff.relative` setting read from where git runs) and the base is
+    // HEAD; otherwise the same reads run again from the top, with the base.
+    let fresh = repo.top == dir && !repo.initial;
+    let (list_outs, more_outs) = if fresh {
+        (at_list.iter().map(|&i| take(i)).collect::<Vec<_>>(), at_more.iter().map(|&i| take(i)).collect::<Vec<_>>())
+    } else {
+        let mut b = Batch::new();
+        let listing = source.map(|s| listing_jobs(s, &repo.base)).unwrap_or_default();
+        for args in &listing {
+            b.add(&repo.top, args);
+        }
+        for args in &more(&repo.base) {
+            b.add(&repo.top, args);
+        }
+        let mut outs = b.run();
+        let rest = outs.split_off(listing.len());
+        (outs, rest)
+    };
+    Ok(Some((repo, status, more_outs, list_outs)))
+}
+
+/// The reads a source's file list comes from, against BASE, in the order
+/// `listing_of` wants their answers.
+fn listing_jobs(source: &Source, base: &str) -> Vec<Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    match source {
+        Source::Diff => vec![
+            s(&["diff", base, "-M", "--numstat", "-z"]),
+            crate::review::diff_args("C", base, &[]),
+            crate::review::diff_args("A", base, &[]),
+            crate::review::diff_args("B", base, &[]),
+        ],
+        Source::Todo => vec![
+            s(&["diff", "--numstat", "-z"]),
+            crate::review::diff_args("C", base, &[]),
+            crate::review::diff_args("A", base, &[]),
+            crate::review::diff_args("B", base, &[]),
+        ],
+        Source::Show(rev) => vec![
+            s(&["show", "-s", "--format=%H%x00%h%x00%s%x00%an%x00%aI", rev]),
+            s(&["show", "--format=", "--name-status", "-z", rev]),
+            s(&["show", "--format=", "--numstat", "-z", rev]),
+        ],
+    }
+}
+
+/// The files a source lists, from its reads' answers (`listing_jobs`'s
+/// order), checked in the order the reads would fail one after another.
+fn listing_of(source: &Source, repo: &Repo, status: &str, outs: Vec<Result<Out>>) -> Result<(Vec<File>, Option<Commit>)> {
+    let mut outs = outs.into_iter();
+    let mut next = || outs.next().expect("every read answers");
+    match source {
+        Source::Diff | Source::Todo => {
+            let mut files = status_files(status);
+            if matches!(source, Source::Todo) {
+                // Left to review is the index against the files: no rename
+                // across them.
+                files.retain(|f| f.todo);
+                for f in &mut files {
+                    f.old_path = None;
+                    if f.status == 'R' {
+                        f.status = 'M';
+                    }
+                }
+            }
+            counts(repo, &mut files, next()?);
+            let c = need(next()?, "git diff", &repo.top)?;
+            let a = need(next()?, "git diff", &repo.top)?;
+            let b = need(next()?, "git diff", &repo.top)?;
+            let all = crate::review::counts(&files, &c.out, &a.out, &b.out);
+            for f in files.iter_mut() {
+                if let Some(&(changed, reviewed)) = all.get(&f.path) {
+                    f.changed = Some(changed);
+                    f.reviewed = Some(reviewed);
+                }
+            }
+            Ok((files, None))
+        }
+        Source::Show(rev) => {
+            let commit = commit_of(repo, rev, next())?;
+            let names = need(next()?, "git show", &repo.top)?;
+            let mut files = name_status(&names.text());
+            let mut stats = HashMap::new();
+            let out = next()?;
+            if out.ok() {
+                numstat(&out.text(), &mut stats);
+            }
+            for f in &mut files {
+                if let Some(&(add, del, binary)) = stats.get(&f.path) {
+                    f.add = add;
+                    f.del = del;
+                    f.binary = binary;
+                }
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok((files, Some(commit)))
         }
     }
-    counts(repo, &mut files, &["diff", "--numstat", "-z"])?;
-    review_counts(repo, &mut files)?;
-    Ok(files)
 }
 
-/// How much of each file's change since the last commit is reviewed.
-fn review_counts(repo: &Repo, files: &mut [File]) -> Result<()> {
-    let all = crate::review::counts(repo, files)?;
-    for f in files.iter_mut() {
-        if let Some(&(changed, reviewed)) = all.get(&f.path) {
-            f.changed = Some(changed);
-            f.reviewed = Some(reviewed);
-        }
-    }
-    Ok(())
-}
-
-
-/// The counts git's numstat (ARGS) gives each of FILES; a file nobody added
-/// yet counts its own lines.
-fn counts(repo: &Repo, files: &mut [File], args: &[&str]) -> Result<()> {
+/// The counts git's numstat gives each of FILES; a file nobody added yet
+/// counts its own lines.
+fn counts(repo: &Repo, files: &mut [File], out: Out) {
     let dir = &repo.top;
     let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
-    let out = git(dir, args)?;
     if out.ok() {
         numstat(&out.text(), &mut stats);
     }
@@ -224,15 +390,11 @@ fn counts(repo: &Repo, files: &mut [File], args: &[&str]) -> Result<()> {
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(())
 }
 
-/// git's own list of what isn't committed, each file once.
-fn status_files(repo: &Repo) -> Result<Vec<File>> {
-    let dir = &repo.top;
-    // -uall lists the files in a new folder, not just the folder.
-    let status = need(git(dir, &["status", "--porcelain=v2", "-z", "-uall"])?, "git status", dir)?;
-    let text = status.text();
+/// git's own list of what isn't committed, each file once, from a
+/// `--porcelain=v2 -z` status (its `# ` fields are skipped).
+pub fn status_files(text: &str) -> Vec<File> {
     let fields: Vec<&str> = text.split('\0').collect();
     let mut files = Vec::new();
     let mut i = 0usize;
@@ -321,7 +483,7 @@ fn status_files(repo: &Repo) -> Result<Vec<File>> {
             });
         }
     }
-    Ok(files)
+    files
 }
 
 /// The letter the panel shows, from git's two-character code: the working
@@ -390,14 +552,13 @@ fn new_file_lines(path: &Path) -> (u32, bool) {
     ((lines + extra) as u32, false)
 }
 
-/// One commit: what it says about itself.
-pub fn commit_of(repo: &Repo, rev: &str) -> Result<Commit> {
-    let dir = &repo.top;
-    let out = git(dir, &["show", "-s", "--format=%H%x00%h%x00%s%x00%an%x00%aI", rev])?;
+/// One commit: what it says about itself, from `git show -s`'s answer.
+fn commit_of(repo: &Repo, rev: &str, out: Result<Out>) -> Result<Commit> {
+    let out = out?;
     if !out.ok() {
         return Err(Error::new(Code::NoSuchFile, format!("no such commit: {rev}"))
             .help("a commit, a branch or a tag; HEAD is the last commit")
-            .at(dir.display().to_string()));
+            .at(repo.top.display().to_string()));
     }
     let text = out.text();
     let mut parts = text.trim_end().split('\0');
@@ -408,32 +569,6 @@ pub fn commit_of(repo: &Repo, rev: &str) -> Result<Commit> {
         author: parts.next().unwrap_or("").to_string(),
         when: parts.next().unwrap_or("").to_string(),
     })
-}
-
-/// The files one commit changed. The first commit in a repository works too:
-/// `git show` compares it with nothing.
-pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<File>> {
-    let dir = &repo.top;
-    let names = need(
-        git(dir, &["show", "--format=", "--name-status", "-z", rev])?,
-        "git show",
-        dir,
-    )?;
-    let mut files = name_status(&names.text());
-    let mut stats = HashMap::new();
-    let out = git(dir, &["show", "--format=", "--numstat", "-z", rev])?;
-    if out.ok() {
-        numstat(&out.text(), &mut stats);
-    }
-    for f in &mut files {
-        if let Some(&(add, del, binary)) = stats.get(&f.path) {
-            f.add = add;
-            f.del = del;
-            f.binary = binary;
-        }
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
 }
 
 /// `--name-status -z`: a letter (R and C with a score), then the path, or
@@ -486,71 +621,52 @@ pub(crate) fn name_status(text: &str) -> Vec<File> {
     files
 }
 
-/// The unified diff of one file. An untracked file has nothing to compare
-/// with, so its own text is written as one all-added hunk.
-pub fn file_diff(repo: &Repo, source: &Source, file: &File, context: u32) -> Result<String> {
-    let dir = &repo.top;
+// ---------------------------------------------------------------- one file's diff and versions
+
+/// A path is a path, whatever characters it has.
+pub fn literal(p: &str) -> String {
+    format!(":(literal){p}")
+}
+
+/// The `git diff` (or `git show`) for one file's unified diff, against
+/// BASE, with OLD too for a rename: one change across two paths, which with
+/// only the new one git would call a new file. None for a file nobody
+/// added yet: it isn't in the repository at all, so git has nothing to
+/// compare, and its own text is the whole change (`added_whole`).
+pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>, context: u32) -> Vec<String> {
     let ctx = format!("-U{context}");
-    // A path is a path, whatever characters it has.
-    let lit = format!(":(literal){}", file.path);
-    let lit_old = file.old_path.as_ref().map(|o| format!(":(literal){o}"));
+    let mut args: Vec<String> = Vec::new();
     match source {
         Source::Diff | Source::Todo => {
-            // An untracked file isn't in the repository at all, so git has
-            // nothing to compare: its own text is the whole change.
-            if file.untracked {
-                return Ok(added_whole(&dir.join(&file.path), &file.path));
-            }
-            let mut args: Vec<&str> = vec!["diff"];
+            args.push("diff".into());
             if matches!(source, Source::Diff) {
-                args.extend([repo.base.as_str(), "-M"]);
+                args.extend([base.to_string(), "-M".into()]);
             }
-            args.extend([
-                ctx.as_str(),
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--",
-                &lit,
-            ]);
-            // A rename is one change across two paths: with only the new one
-            // git would call it a new file.
-            if let (Source::Diff, Some(old)) = (source, &lit_old) {
-                args.push(old);
+            for a in [ctx.as_str(), "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--"] {
+                args.push(a.into());
             }
-            let out = need(git(dir, &args)?, "git diff", dir)?;
-            Ok(out.text())
+            args.push(literal(path));
+            if let (Source::Diff, Some(old)) = (source, old) {
+                args.push(literal(old));
+            }
         }
         Source::Show(rev) => {
-            let mut args: Vec<&str> = vec![
-                "show",
-                "--format=",
-                &ctx,
-                "-M",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                rev,
-                "--",
-                &lit,
-            ];
-            if let Some(old) = &lit_old {
-                args.push(old);
+            for a in ["show", "--format=", &ctx, "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", rev, "--"] {
+                args.push(a.into());
             }
-            let out = need(git(dir, &args)?, "git show", dir)?;
-            Ok(out.text())
+            args.push(literal(path));
+            if let Some(old) = old {
+                args.push(literal(old));
+            }
         }
     }
+    args
 }
 
 /// A file with no earlier version, as git writes its diff: the headers of a
 /// new file (with its mode), then every line added. An empty file is the
 /// headers alone; a binary one has no text to show, so nothing.
-fn added_whole(path: &Path, name: &str) -> String {
+pub fn added_whole(path: &Path, name: &str) -> String {
     let Ok(bytes) = std::fs::read(path) else { return String::new() };
     if bytes.contains(&0) {
         return String::new();
@@ -577,40 +693,32 @@ fn added_whole(path: &Path, name: &str) -> String {
     out
 }
 
-/// The file as it was and as it is, for the colors. Either can be missing (a
-/// file that was just added, or just deleted).
-pub fn versions(repo: &Repo, source: &Source, file: &File) -> (Option<String>, Option<String>) {
-    let dir = &repo.top;
-    let old_path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
+/// The `git show` that reads one version of a file, for the colours: what
+/// SOURCE compares from (`old`) and to (`new`). None when that side isn't
+/// in git (the file as it is now is read from the disk).
+pub fn version_args(source: &Source, base: &str, path: &str, old_path: &str) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let show = |what: String| Some(vec!["show".to_string(), what]);
     match source {
-        Source::Diff => {
-            let old = if repo.initial || file.untracked || file.status == 'A' {
-                None
-            } else {
-                show(repo, &format!("{}:{old_path}", repo.base))
-            };
-            let new = if file.status == 'D' {
-                None
-            } else {
-                std::fs::read(dir.join(&file.path)).ok().and_then(text_of)
-            };
-            (old, new)
-        }
-        Source::Todo => {
-            let old = if file.untracked { None } else { show(repo, &format!(":{}", file.path)) };
-            let new = if file.status == 'D' { None } else { std::fs::read(dir.join(&file.path)).ok().and_then(text_of) };
-            (old, new)
-        }
-        Source::Show(rev) => {
-            let old = if file.status == 'A' { None } else { show(repo, &format!("{rev}^:{old_path}")) };
-            let new = if file.status == 'D' { None } else { show(repo, &format!("{rev}:{}", file.path)) };
-            (old, new)
-        }
+        Source::Diff => (show(format!("{base}:{old_path}")), None),
+        Source::Todo => (show(format!(":{path}")), None),
+        Source::Show(rev) => (show(format!("{rev}^:{old_path}")), show(format!("{rev}:{path}"))),
     }
 }
 
-fn show(repo: &Repo, what: &str) -> Option<String> {
-    let out = git(&repo.top, &["show", what]).ok()?;
+/// Whether SOURCE has an old (new) version of FILE to colour at all. Either
+/// can be missing: a file that was just added, or just deleted.
+pub fn has_versions(repo: &Repo, source: &Source, file: &File) -> (bool, bool) {
+    match source {
+        Source::Diff => (!(repo.initial || file.untracked || file.status == 'A'), file.status != 'D'),
+        Source::Todo => (!file.untracked, file.status != 'D'),
+        Source::Show(_) => (file.status != 'A', file.status != 'D'),
+    }
+}
+
+/// One version's text from `git show`'s answer: None when git hasn't it, or
+/// it isn't text.
+pub fn shown(out: Result<Out>) -> Option<String> {
+    let out = out.ok()?;
     if !out.ok() {
         return None;
     }
@@ -627,7 +735,7 @@ fn is_executable(_path: &Path) -> bool {
     false
 }
 
-fn text_of(bytes: Vec<u8>) -> Option<String> {
+pub fn text_of(bytes: Vec<u8>) -> Option<String> {
     if bytes.contains(&0) {
         return None;
     }
@@ -724,5 +832,33 @@ mod tests {
         head_line("# branch.oid (initial)", &mut r);
         head_line("# branch.head (detached)", &mut r);
         assert!(r.initial && r.branch.is_none() && r.head.is_none());
+    }
+
+    #[test]
+    fn the_status_files_and_the_head_lines_come_from_one_status() {
+        // One `git status --branch -uall`: its `# ` fields are the head's, and
+        // the rest are the files, so one read serves both.
+        let text = "# branch.oid abc\u{0}# branch.head main\u{0}1 .M N... 100644 100644 100644 a b src/a.rs\u{0}\
+                    2 R. N... 100644 100644 100644 a b R100 new.rs\u{0}old.rs\u{0}? fresh.txt\u{0}";
+        let files = status_files(text);
+        let got: Vec<(&str, char, Option<&str>, bool)> =
+            files.iter().map(|f| (f.path.as_str(), f.status, f.old_path.as_deref(), f.untracked)).collect();
+        assert_eq!(got, vec![("src/a.rs", 'M', None, false), ("new.rs", 'R', Some("old.rs"), false), ("fresh.txt", 'A', None, true)]);
+        let mut r = repo_from(PathBuf::from("/x"), "/x/.git", text);
+        assert_eq!((r.branch.take().as_deref(), r.head.as_deref(), r.name.as_str()), (Some("main"), Some("abc"), "x"));
+    }
+
+    #[test]
+    fn the_file_diff_names_a_renames_two_paths_only_since_the_last_commit() {
+        let diff = file_diff_args(&Source::Diff, "HEAD", "new.rs", Some("old.rs"), 3);
+        assert_eq!(diff[..3], ["diff", "HEAD", "-M"]);
+        assert_eq!(diff[diff.len() - 2..], [":(literal)new.rs", ":(literal)old.rs"]);
+        let todo = file_diff_args(&Source::Todo, "HEAD", "new.rs", Some("old.rs"), 0);
+        assert_eq!(todo[0], "diff");
+        assert!(!todo.contains(&"HEAD".to_string()) && !todo.contains(&":(literal)old.rs".to_string()), "{todo:?}");
+        assert!(todo.contains(&"-U0".to_string()));
+        let show = file_diff_args(&Source::Show("abc".into()), "HEAD", "n", Some("o"), 3);
+        assert_eq!(show[0], "show");
+        assert_eq!(show[show.len() - 4..], ["abc", "--", ":(literal)n", ":(literal)o"]);
     }
 }

@@ -21,7 +21,7 @@
 //! change keeps what it replaced, so `rift undo` puts it back, and refuses
 //! when the file or the index moved on since.
 use crate::err::{Code, Error, Result};
-use crate::run::{git, git_input, git_write, need};
+use crate::run::{git, git_input, git_write, need, Batch};
 use crate::scan::{File, Repo, Source};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -255,32 +255,35 @@ pub fn new_to_old(hunks: &[Raw], n: u32) -> u32 {
 
 const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"];
 
-fn diff_of(repo: &Repo, which: &str, paths: &[&str]) -> Result<Vec<u8>> {
-    let mut args: Vec<&str> = vec!["diff"];
+/// The `git diff` that reads one of the three: C (the last commit against the
+/// files), A (the last commit against the index) or B (the index against
+/// the files), for PATHS or the whole repository.
+pub fn diff_args(which: &str, base: &str, paths: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["diff".into()];
     match which {
-        "C" => args.extend(["-M", repo.base.as_str()]),
-        "A" => args.extend(["--cached", "-M", repo.base.as_str()]),
+        "C" => args.extend(["-M".to_string(), base.to_string()]),
+        "A" => args.extend(["--cached".to_string(), "-M".into(), base.to_string()]),
         _ => {}
     }
-    args.extend(DIFF);
+    args.extend(DIFF.iter().map(|a| a.to_string()));
     if !paths.is_empty() {
-        args.push("--");
-        args.extend(paths.iter().copied());
+        args.push("--".into());
+        args.extend(paths.iter().map(|p| p.to_string()));
     }
-    Ok(need(git(&repo.top, &args)?, "git diff", &repo.top)?.out)
+    args
 }
 
-fn literal(p: &str) -> String {
+pub fn literal(p: &str) -> String {
     format!(":(literal){p}")
 }
 
 /// For every changed file: how many lines changed since the last commit, and
-/// how many of those are reviewed (staged). A file nobody added yet has
-/// none reviewed; a binary one has no lines (None).
-pub fn counts(repo: &Repo, files: &[File]) -> Result<HashMap<String, (u32, u32)>> {
-    let c = read(&diff_of(repo, "C", &[])?);
-    let a = read(&diff_of(repo, "A", &[])?);
-    let b = read(&diff_of(repo, "B", &[])?);
+/// how many of those are reviewed (staged), from the three diffs' text. A
+/// file nobody added yet has none reviewed; a binary one has no lines (None).
+pub fn counts(files: &[File], c: &[u8], a: &[u8], b: &[u8]) -> HashMap<String, (u32, u32)> {
+    let c = read(c);
+    let a = read(a);
+    let b = read(b);
     let none = Sides::default();
     let mut out = HashMap::new();
     for f in files {
@@ -298,7 +301,7 @@ pub fn counts(repo: &Repo, files: &[File]) -> Result<HashMap<String, (u32, u32)>
         let reviewed = cs.del.overlap(a_del) + cs.add.len() - cs.add.overlap(b_add);
         out.insert(f.path.clone(), (changed, reviewed));
     }
-    Ok(out)
+    out
 }
 
 /// For one file's lines since the last commit: the removed ones the index
@@ -320,22 +323,30 @@ impl Flags {
     }
 }
 
-pub fn flags(repo: &Repo, file: &File) -> Result<Flags> {
-    if file.untracked {
-        return Ok(Flags { a_del: Ranges::default(), b_add: Ranges::default(), untracked: true });
-    }
+/// The paths FILE's A diff (the last commit against the index) is read for:
+/// both of a rename's names, so the index's rename reads as one change.
+pub fn flag_paths(file: &File) -> Vec<String> {
     let mut paths = vec![literal(&file.path)];
     if let Some(old) = &file.old_path {
         paths.push(literal(old));
     }
-    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let a = read(&diff_of(repo, "A", &refs)?);
-    let b = read(&diff_of(repo, "B", &refs[..1])?);
-    Ok(Flags {
+    paths
+}
+
+/// FILE's flags from its A and B diffs' text (`flag_paths` for A, the file
+/// alone for B). A file nobody added yet has no lines reviewed, and needs
+/// no diff.
+pub fn flags(file: &File, a: &[u8], b: &[u8]) -> Flags {
+    if file.untracked {
+        return Flags { a_del: Ranges::default(), b_add: Ranges::default(), untracked: true };
+    }
+    let a = read(a);
+    let b = read(b);
+    Flags {
         a_del: a.get(&file.path).map(|s| s.del.clone()).unwrap_or_default(),
         b_add: b.get(&file.path).map(|s| s.add.clone()).unwrap_or_default(),
         untracked: false,
-    })
+    }
 }
 
 // ---------------------------------------------------------------- picking lines
@@ -517,9 +528,17 @@ struct Entry {
 }
 
 fn entries(repo: &Repo, paths: &[String]) -> Result<Vec<Entry>> {
+    // Every path's two reads at once, then each read as it would be alone.
+    let mut b = Batch::new();
+    for p in paths {
+        b.add(&repo.top, &["ls-files", "-s", "-z", "--", &literal(p)]);
+        b.add(&repo.top, &["status", "--porcelain=v2", "-z", "-uno", "--", &literal(p)]);
+    }
+    let mut outs = b.run().into_iter();
     let mut out = Vec::new();
     for p in paths {
-        let ls = need(git(&repo.top, &["ls-files", "-s", "-z", "--", &literal(p)])?, "git ls-files", &repo.top)?;
+        let (ls, st) = (outs.next().expect("every read answers"), outs.next().expect("every read answers"));
+        let ls = need(ls?, "git ls-files", &repo.top)?;
         let text = ls.text();
         let mut line = None;
         for rec in text.split('\0').filter(|r| !r.is_empty()) {
@@ -536,7 +555,7 @@ fn entries(repo: &Repo, paths: &[String]) -> Result<Vec<Entry>> {
             }
             line = Some(format!("{mode} {oid}"));
         }
-        let st = git(&repo.top, &["status", "--porcelain=v2", "-z", "-uno", "--", &literal(p)])?;
+        let st = st?;
         let ita = st.text().split('\0').any(|r| r.starts_with("1 .A ") && r.ends_with(&format!(" {p}")));
         out.push(Entry { path: p.clone(), line, ita });
     }
@@ -814,38 +833,51 @@ fn paths_of(file: &File) -> Vec<String> {
     p
 }
 
-/// The lines left to review in FILE (the index against it): a new file's
-/// are all of it.
-fn left(repo: &Repo, file: &File, ita: bool) -> Result<Vec<Raw>> {
-    if file.untracked || ita {
-        let now = std::fs::read(repo.top.join(&file.path)).unwrap_or_default();
-        let (lines, ends) = lines_of(&now);
-        let n = lines.len() as u32;
-        if n == 0 {
-            return Ok(Vec::new());
+/// The lines left to review in FILE (the index against it, B), and what of
+/// it is reviewed already (the last commit against the index, A, when
+/// SOURCE numbers removed lines by the last commit): both diffs read at
+/// once. A new file's lines are all of it, and none is reviewed.
+fn left(repo: &Repo, file: &File, ita: bool, source: &Source) -> Result<(Vec<Raw>, Vec<Raw>)> {
+    let want_a = !(matches!(source, Source::Todo) || file.untracked);
+    let mut batch = Batch::new();
+    let lit = literal(&file.path);
+    let at_b = (!(file.untracked || ita)).then(|| batch.add(&repo.top, &diff_args("B", &repo.base, &[&lit])));
+    let refs = flag_paths(file);
+    let at_a = want_a.then(|| batch.add(&repo.top, &diff_args("A", &repo.base, &refs.iter().map(String::as_str).collect::<Vec<_>>())));
+    let mut outs: Vec<Option<Result<crate::run::Out>>> = batch.run().into_iter().map(Some).collect();
+    let b = match at_b {
+        Some(i) => {
+            let out = need(outs[i].take().expect("read once")?, "git diff", &repo.top)?;
+            read(&out.out).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
         }
-        let lines = lines.into_iter().enumerate().map(|(i, text)| RawLine {
-            kind: b'+', old: None, new: Some(i as u32 + 1), text, last: i as u32 + 1 == n && !ends,
-        }).collect();
-        return Ok(vec![Raw { old_start: 1, old_lines: 0, new_start: 1, new_lines: n, lines }]);
-    }
-    Ok(read(&diff_of(repo, "B", &[&literal(&file.path)])?).remove(&file.path).map(|s| s.hunks).unwrap_or_default())
+        None => {
+            let now = std::fs::read(repo.top.join(&file.path)).unwrap_or_default();
+            let (lines, ends) = lines_of(&now);
+            let n = lines.len() as u32;
+            if n == 0 {
+                Vec::new()
+            } else {
+                let lines = lines.into_iter().enumerate().map(|(i, text)| RawLine {
+                    kind: b'+', old: None, new: Some(i as u32 + 1), text, last: i as u32 + 1 == n && !ends,
+                }).collect();
+                vec![Raw { old_start: 1, old_lines: 0, new_start: 1, new_lines: n, lines }]
+            }
+        }
+    };
+    let a = match at_a {
+        Some(i) => {
+            let out = need(outs[i].take().expect("read once")?, "git diff", &repo.top)?;
+            read(&out.out).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    Ok((b, a))
 }
 
 /// Which lines of B (the index against the file) PICKS are. SOURCE says how
 /// a removed line is numbered: from the last commit (diff), or from the
-/// index (todo).
-fn in_b(repo: &Repo, file: &File, b: &[Raw], picks: &[Pick], source: &Source) -> Result<Chosen> {
-    let a = if matches!(source, Source::Todo) || file.untracked {
-        Vec::new()
-    } else {
-        let mut ps = vec![literal(&file.path)];
-        if let Some(old) = &file.old_path {
-            ps.push(literal(old));
-        }
-        let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
-        read(&diff_of(repo, "A", &refs)?).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
-    };
+/// index (todo); A says where the last commit's lines are in the index.
+fn in_b(a: &[Raw], b: &[Raw], picks: &[Pick], source: &Source) -> Chosen {
     let a_del = Ranges(a.iter().filter(|h| h.old_lines > 0).map(|h| (h.old_start, h.old_lines)).collect());
     let mut olds = std::collections::HashSet::new();
     let mut news = std::collections::HashSet::new();
@@ -860,14 +892,14 @@ fn in_b(repo: &Repo, file: &File, b: &[Raw], picks: &[Pick], source: &Source) ->
             // Removed in the index already: reviewed, nothing left to do.
             Pick::Old(n) if a_del.has(n) => {}
             Pick::Old(n) => {
-                olds.insert(old_to_new(&a, n));
+                olds.insert(old_to_new(a, n));
             }
         }
     }
-    Ok(choose(b, |l| match l.kind {
+    choose(b, |l| match l.kind {
         b'+' => l.new.is_some_and(|n| news.contains(&n)),
         _ => l.old.is_some_and(|n| olds.contains(&n)),
-    }))
+    })
 }
 
 /// Stages (or with UNSTAGE takes back) FILES whole, or PICKS of one file's
@@ -936,8 +968,8 @@ pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sourc
                     .help("stage it whole: no --lines"));
             }
             if !unstage {
-                let b = left(repo, file, ita)?;
-                let chosen = in_b(repo, file, &b, picks, source)?;
+                let (b, a) = left(repo, file, ita, source)?;
+                let chosen = in_b(&a, &b, picks, source);
                 if chosen.is_empty() {
                     return Ok(Done { files: Vec::new(), undo: None });
                 }
@@ -957,14 +989,19 @@ pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sourc
                     set_index(repo, &file.path, &forward(&old, &b, &chosen), &mode)?;
                 }
             } else {
-                let mut ps = vec![literal(&file.path)];
-                if let Some(o) = &file.old_path {
-                    ps.push(literal(o));
-                }
+                let ps = flag_paths(file);
                 let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
-                let a = read(&diff_of(repo, "A", &refs)?).remove(&file.path).map(|s| s.hunks).unwrap_or_default();
-                let b = if file.untracked { Vec::new() } else {
-                    read(&diff_of(repo, "B", &refs[..1])?).remove(&file.path).map(|s| s.hunks).unwrap_or_default()
+                let mut batch = Batch::new();
+                batch.add(&repo.top, &diff_args("A", &repo.base, &refs));
+                if !file.untracked {
+                    batch.add(&repo.top, &diff_args("B", &repo.base, &refs[..1]));
+                }
+                let mut outs = batch.run().into_iter();
+                let a_out = need(outs.next().expect("A answers")?, "git diff", &repo.top)?;
+                let a = read(&a_out.out).remove(&file.path).map(|s| s.hunks).unwrap_or_default();
+                let b = match outs.next() {
+                    Some(out) => read(&need(out?, "git diff", &repo.top)?.out).remove(&file.path).map(|s| s.hunks).unwrap_or_default(),
+                    None => Vec::new(),
                 };
                 let b_add = Ranges(b.iter().filter(|h| h.new_lines > 0).map(|h| (h.new_start, h.new_lines)).collect());
                 let mut olds = std::collections::HashSet::new();
@@ -1061,8 +1098,8 @@ pub fn discard(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sou
                 if files.len() != 1 {
                     return Err(Error::new(Code::BadArgs, "--lines is for one file at a time").help("one --path with it"));
                 }
-                let b = left(repo, f, ita)?;
-                let chosen = in_b(repo, f, &b, picks, source)?;
+                let (b, a) = left(repo, f, ita, source)?;
+                let chosen = in_b(&a, &b, picks, source);
                 if chosen.is_empty() {
                     continue;
                 }
