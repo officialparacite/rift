@@ -23,6 +23,9 @@ pub enum Code {
     NoGit,
     /// No such file in that folder or commit.
     NoSuchFile,
+    /// No such commit: a --rev that names none, or one further back than
+    /// the repository goes.
+    NoCommit,
     /// A rift message that doesn't follow the protocol (a path leading out of
     /// the folder is one).
     BadMessage,
@@ -45,6 +48,7 @@ impl Code {
             Code::GitFailed => "git_failed",
             Code::NoGit => "no_git",
             Code::NoSuchFile => "no_such_file",
+            Code::NoCommit => "no_commit",
             Code::BadMessage => "bad_message",
             Code::ApplyFailed => "apply_failed",
             Code::Io => "io",

@@ -761,10 +761,18 @@ fn restore_index(repo: &Repo, list: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+/// What an undo did: the files it touched, and the redo, a snapshot in the
+/// same format of what it replaced, so `rift undo` with it does the thing
+/// again (and answers with its own redo).
+pub struct Undone {
+    pub files: Vec<String>,
+    pub redo: PathBuf,
+}
+
 /// `rift undo`: what a stage, an unstage or a throw-away replaced, put back,
 /// unless the file or its index entry changed since (then nothing is
 /// touched, and it says which).
-pub fn undo(repo: &Repo, manifest: &Path) -> Result<Vec<String>> {
+pub fn undo(repo: &Repo, manifest: &Path) -> Result<Undone> {
     let text = std::fs::read_to_string(manifest)
         .map_err(|e| Error::new(Code::NoSuchFile, format!("can't read {}: {e}", manifest.display())))?;
     let m: Value = serde_json::from_str(&text).map_err(|_| Error::new(Code::BadArgs, format!("{} isn't one of Rift's undos", manifest.display())))?;
@@ -804,16 +812,27 @@ pub fn undo(repo: &Repo, manifest: &Path) -> Result<Vec<String>> {
             touched.push(p);
         }
     }
-    // Done: its files go, as an undo is taken once.
-    for x in m["files"].as_array().cloned().unwrap_or_default() {
-        for side in ["before", "after"] {
-            if let Some(f) = x[side]["file"].as_str() {
-                let _ = std::fs::remove_file(f);
-            }
-        }
-    }
+    // Done: an undo is taken once, so the manifest goes. What it replaced
+    // is the redo: the same snapshot with its two sides swapped, kept beside
+    // it (the blobs are shared, so they stay).
+    let swap = |x: &Value| json!({ "before": x["after"], "after": x["before"] });
+    let redo = json!({
+        "rift": 1,
+        "what": m["what"],
+        "top": m["top"],
+        "index": m["index"].as_array().map(|list| list.iter().map(swap).collect::<Vec<_>>()).unwrap_or_default(),
+        "files": m["files"].as_array().map(|list| list.iter().map(|x| {
+            let mut v = swap(x);
+            v["path"] = x["path"].clone();
+            v
+        }).collect::<Vec<_>>()).unwrap_or_default(),
+    });
+    let dir = crate::patch::keep_dir()?;
+    let path = dir.join(format!("undo-{}.json", crate::patch::unique()));
+    std::fs::write(&path, serde_json::to_string(&redo).unwrap_or_default())
+        .map_err(|e| crate::err::io("can't write the redo", e))?;
     let _ = std::fs::remove_file(manifest);
-    Ok(touched)
+    Ok(Undone { files: touched, redo: path })
 }
 
 // ---------------------------------------------------------------- stage, unstage, throw away
@@ -913,6 +932,10 @@ pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sourc
         return Err(Error::new(Code::BadArgs, "nothing staged shows in todo, so nothing there can be unstaged")
             .help("unstage lines from --source diff, where the staged ones show"));
     }
+    if !unstage && matches!(source, Source::Staged) {
+        return Err(Error::new(Code::BadArgs, "everything in staged is reviewed already: there's nothing to stage")
+            .help("m there takes a review back: --unstage"));
+    }
     let mut paths = Vec::new();
     for f in files {
         if f.conflict {
@@ -991,9 +1014,12 @@ pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sourc
             } else {
                 let ps = flag_paths(file);
                 let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+                // From staged, an added line is already the index's number: B
+                // (the index against the file) has nothing to say.
+                let staged = matches!(source, Source::Staged);
                 let mut batch = Batch::new();
                 batch.add(&repo.top, &diff_args("A", &repo.base, &refs));
-                if !file.untracked {
+                if !file.untracked && !staged {
                     batch.add(&repo.top, &diff_args("B", &repo.base, &refs[..1]));
                 }
                 let mut outs = batch.run().into_iter();
@@ -1010,6 +1036,9 @@ pub fn stage(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sourc
                     match *p {
                         Pick::Old(n) => {
                             olds.insert(n);
+                        }
+                        Pick::New(n) if staged => {
+                            news.insert(n);
                         }
                         // Not in the index yet: not reviewed, nothing to take back.
                         Pick::New(n) if b_add.has(n) => {}
@@ -1061,6 +1090,9 @@ fn worktree_mode(path: &Path) -> String {
 pub fn discard(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Source) -> Result<Done> {
     if matches!(source, Source::Show(_)) {
         return Err(Error::new(Code::BadArgs, "a commit can't be thrown away here").help("that's for git (lazygit, ^b g)"));
+    }
+    if matches!(source, Source::Staged) {
+        return Err(Error::new(Code::BadArgs, "a staged change is reviewed: Rift never throws it away").help("m takes the review back first"));
     }
     let mut paths = Vec::new();
     for f in files {

@@ -29,8 +29,10 @@ pub fn of(root: &Path, message: &Message) -> Result<String> {
             let mut files: Vec<(&str, Vec<Swap>)> = Vec::new();
             for place in places {
                 // A place with no answer points at some lines (and may say
-                // something about them in its note): it changes nothing.
-                let Some(new) = place.replace_with.as_deref() else { continue };
+                // something about them in its note): it changes nothing. An
+                // answer is `replace_with`, or the code edited in place when
+                // the message's detail says what the lines were.
+                let Some(new) = place.answer() else { continue };
                 let swap = swap(root, place, new)?;
                 match files.iter_mut().find(|(file, _)| *file == place.file) {
                     Some((_, list)) => list.push(swap),
@@ -191,7 +193,8 @@ pub enum Found {
 /// at an offset); if it changed, it isn't guessed at.
 pub fn find(lines: &[&str], place: &Place) -> Found {
     let (first, last) = (place.first as usize, (place.last as usize).min(lines.len()));
-    let want = if place.code.is_empty() { Vec::new() } else { split(&place.code) };
+    let original = place.original();
+    let want = if original.is_empty() { Vec::new() } else { split(&original) };
     if want.is_empty() {
         // No code to look for: its numbers say, if the file still has them.
         return if first >= 1 && first <= lines.len() { Found::Here(first, last.max(first)) } else { Found::Gone };
@@ -227,7 +230,7 @@ fn swap(root: &Path, place: &Place, new: &str) -> Result<Swap> {
     let raw: Vec<&str> = text.split_inclusive('\n').collect();
     // Past the file's end, a place with code may still have moved up (it's
     // found by its text below); one with none has only its numbers.
-    if place.code.is_empty() && place.first as usize > lines.len() {
+    if place.original().is_empty() && place.first as usize > lines.len() {
         return Err(Error::new(
             Code::BadMessage,
             format!("{} has {} lines, so line {} isn't there", place.file, lines.len(), place.first),
@@ -907,7 +910,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let dir = tempdir();
         std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let place = Place { file: "a.txt".into(), first: 2, last: 2, code: "two".into(),
-            replace_with: Some("TWO\nand a half".into()), note: None };
+            replace_with: Some("TWO\nand a half".into()), note: None, detail: None };
         let p = of(&dir, &Message::Code { places: vec![place] }).unwrap();
 
         assert_eq!(p, "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -2,1 +2,2 @@\n-two\n+TWO\n+and a half\n", "{}", p);
@@ -919,7 +922,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let dir = tempdir();
         std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let place = Place { file: "a.txt".into(), first: 1, last: 2, code: "one\ntwo".into(),
-            replace_with: Some(String::new()), note: None };
+            replace_with: Some(String::new()), note: None, detail: None };
         let p = of(&dir, &Message::Code { places: vec![place] }).unwrap();
         assert_eq!(p, "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,0 @@\n-one\n-two\n", "{}", p);
         std::fs::remove_dir_all(&dir).ok();
@@ -930,7 +933,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
         let dir = tempdir();
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         let place = Place { file: "a.txt".into(), first: 9, last: 9, code: String::new(),
-            replace_with: Some("x".into()), note: None };
+            replace_with: Some("x".into()), note: None, detail: None };
         let e = of(&dir, &Message::Code { places: vec![place] }).unwrap_err();
         assert_eq!(e.code, Code::BadMessage);
         assert!(e.message.contains("has 1 lines"), "{}", e.message);
@@ -940,7 +943,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
     #[test]
     fn a_code_message_with_no_answer_in_it_is_not_a_change() {
         let dir = tempdir();
-        let place = Place { file: "a.txt".into(), first: 1, last: 1, code: "one".into(), replace_with: None, note: None };
+        let place = Place { file: "a.txt".into(), first: 1, last: 1, code: "one".into(), replace_with: None, note: None, detail: None };
         // It points at the lines; it isn't a change, so there is no patch,
         // and apply's refusal says what an answer looks like.
         assert_eq!(of(&dir, &Message::Code { places: vec![place.clone()] }).unwrap(), "");
@@ -953,7 +956,7 @@ diff --git a/b/c.txt b/b/c.txt\n--- a/b/c.txt\n+++ b/b/c.txt\n@@ -1 +1 @@\n-two\
     fn finds_a_places_code_where_it_is_now() {
         let lines = ["a", "b", "c", "b", "d"];
         let at = |first: u32, last: u32, code: &str| {
-            find(&lines, &Place { file: "x".into(), first, last, code: code.into(), replace_with: None, note: None })
+            find(&lines, &Place { file: "x".into(), first, last, code: code.into(), replace_with: None, note: None, detail: None })
         };
         assert_eq!(at(3, 3, "c"), Found::Here(3, 3));
         assert_eq!(at(1, 1, "c"), Found::Moved(3, 3), "moved");
@@ -989,7 +992,7 @@ mod moved {
     fn place(first: u32, last: u32, code: &str, new: &str) -> Message {
         Message::Code {
             places: vec![Place { file: "a.txt".into(), first, last, code: code.into(),
-                replace_with: Some(new.into()), note: None }],
+                replace_with: Some(new.into()), note: None, detail: None }],
         }
     }
 
@@ -1068,7 +1071,7 @@ mod many {
         dir
     }
     fn at(file: &str, first: u32, last: u32, code: &str, new: &str) -> Place {
-        Place { file: file.into(), first, last, code: code.into(), replace_with: Some(new.into()), note: None }
+        Place { file: file.into(), first, last, code: code.into(), replace_with: Some(new.into()), note: None, detail: None }
     }
     fn thirty() -> String {
         (1..=30).map(|i| format!("line {i}\n")).collect()
@@ -1289,6 +1292,51 @@ mod many {
         let places = vec![at("f.txt", 3, 3, "}", "A\nA2"), at("f.txt", 5, 6, "}\n}", ""), at("f.txt", 8, 8, "}", "B")];
         let now = applied(&dir, places, "f.txt");
         assert_eq!(now, "}\n}\nA\nA2\n}\n}\nB\n}\n}\n", "{now}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_code_edited_in_place_is_the_answer_when_the_detail_says_what_it_was() {
+        use crate::proto::Detail;
+        let dir = dir_with(&[("f.txt", "one\ntwo\nthree\n")]);
+        let line = |kind: &str, old: Option<u32>, new: Option<u32>, text: &str| Detail {
+            kind: kind.into(), old, new, text: text.into(), reviewed: None,
+        };
+        let detail = vec![line("removed", Some(2), None, "old two"), line("added", None, Some(2), "two"), line("same", Some(3), Some(3), "three")];
+        let place = |code: &str| Place {
+            file: "f.txt".into(), first: 2, last: 3, code: code.into(), replace_with: None, note: None, detail: Some(detail.clone()),
+        };
+        // The code as the detail has it (without the removed line): it points.
+        assert_eq!(of(&dir, &Message::Code { places: vec![place("two\nthree")] }).unwrap(), "");
+        // Edited: the kept lines go out, the edited ones come in.
+        let p = of(&dir, &Message::Code { places: vec![place("TWO\nthree")] }).unwrap();
+        assert_eq!(p, "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,2 +2,2 @@\n-two\n-three\n+TWO\n+three\n");
+        assert_eq!(applied(&dir, vec![place("TWO\nthree")], "f.txt"), "one\nTWO\nthree\n");
+        // (And now that they changed, the same message is refused.)
+        assert_eq!(of(&dir, &Message::Code { places: vec![place("TWO\nthree")] }).unwrap_err().code, Code::ApplyFailed);
+        // Emptied: the lines go.
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(applied(&dir, vec![place("")], "f.txt"), "one\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_edited_code_is_found_by_the_details_lines_when_they_moved_and_refused_when_they_changed() {
+        use crate::proto::Detail;
+        let line = |kind: &str, old: Option<u32>, new: Option<u32>, text: &str| Detail {
+            kind: kind.into(), old, new, text: text.into(), reviewed: None,
+        };
+        let detail = vec![line("added", None, Some(1), "two")];
+        let place = Place { file: "a.txt".into(), first: 1, last: 1, code: "TWO".into(), replace_with: None, note: None, detail: Some(detail) };
+        // Moved down two lines: found by the detail's text, not by the edited code.
+        let dir = dir_with(&[("a.txt", "x\ny\ntwo\n")]);
+        let p = of(&dir, &Message::Code { places: vec![place.clone()] }).unwrap();
+        assert!(p.contains("@@ -3,1 +3,1 @@\n-two\n+TWO\n"), "{p}");
+        std::fs::remove_dir_all(&dir).ok();
+        // Gone: refused.
+        let dir = dir_with(&[("a.txt", "x\ny\nz\n")]);
+        let e = of(&dir, &Message::Code { places: vec![place] }).unwrap_err();
+        assert_eq!(e.code, Code::ApplyFailed);
         std::fs::remove_dir_all(&dir).ok();
     }
 

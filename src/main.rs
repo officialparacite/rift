@@ -5,7 +5,7 @@
 //! without a window. Run it in a terminal and it explains itself; run it from
 //! a program and it answers in JSON.
 //!
-//!     rift scan --root DIR [--root DIR...] [--source diff|todo|show --rev REV]
+//!     rift scan --root DIR [--root DIR...] [--source diff|todo|staged|show --rev REV]
 //!     rift diff --root DIR --path FILE [--source ...] [--context N] [--no-syntax]
 //!     rift stage --root DIR --path FILE [--lines +N,-N] [--unstage]
 //!     rift discard --root DIR --path FILE [--lines +N,-N]
@@ -16,7 +16,7 @@
 //!     rift propose --root DIR --patch FILE --from NAME [--note TEXT]
 //!     rift show --root DIR --path FILE [--lines A-B] [--context N]
 //!     rift places --root DIR [--root DIR...] --text FILE
-//!     rift grep --root DIR [--root DIR...] --find TEXT
+//!     rift grep --root DIR [--root DIR...] --find TEXT [--all]
 //!     rift version
 mod diff;
 mod err;
@@ -104,6 +104,8 @@ struct Flags {
     undo: Option<String>,
     /// (grep) the text to find in the lines the changes add.
     find: Option<String>,
+    /// (grep) every line the diffs show, not only the added ones.
+    all: bool,
 }
 
 impl Flags {
@@ -130,6 +132,7 @@ impl Flags {
             unstage: false,
             undo: None,
             find: None,
+            all: false,
         };
         let mut rev: Option<String> = None;
         let mut kind = String::from("diff");
@@ -169,6 +172,7 @@ impl Flags {
                 "--lines" => f.lines = Some(value("--lines")?),
                 "--reverse" => f.reverse = true,
                 "--check" => f.check = true,
+                "--all" => f.all = true,
                 "--no-syntax" => f.syntax = false,
                 "--no-words" => f.words = false,
                 "--json" => f.json = true,
@@ -192,10 +196,11 @@ impl Flags {
         f.source = match kind.as_str() {
             "diff" => Source::Diff,
             "todo" => Source::Todo,
+            "staged" => Source::Staged,
             "show" => Source::Show(rev.unwrap_or_else(|| "HEAD".into())),
             other => {
                 return Err(Error::new(Code::BadArgs, format!("no such source: {other}"))
-                    .help("diff (everything not committed), todo (what's left to review: not staged) or show (one commit, --rev)"))
+                    .help("diff (everything not committed), todo (what's left to review: not staged), staged (what's reviewed) or show (one commit, --rev)"))
             }
         };
         if f.cmd.is_empty() {
@@ -237,7 +242,8 @@ Reviewed is staged: what's in git's index is what you've reviewed.
   rift patch --root DIR --message FILE     what that message would change
   rift apply --root DIR --patch FILE       make the change (--reverse undoes it)
   rift propose --root DIR --patch FILE --from NAME     a diff as a rift message
-  rift grep --root DIR --find TEXT         the added lines that have TEXT
+  rift grep --root DIR --find TEXT         the added lines that have TEXT (--all:
+                                           every line the diffs show)
   rift show --root DIR --path FILE         a file as it is now
   rift places --root DIR --text FILE       the file:line places some text names
   rift version
@@ -245,13 +251,15 @@ Reviewed is staged: what's in git's index is what you've reviewed.
 Options
   --source diff       everything not committed yet (the default)
   --source todo       what's left to review: what isn't staged
+  --source staged     what's reviewed: the last commit against the index
   --source show --rev REV   one commit's own change (HEAD the last one)
   --context N         lines of context around each change (3)
   --no-syntax         skip the colours
   --no-words          skip the marks on the words that changed
   --json              JSON even in a terminal
   --lines +N,-N       (stage, discard) the lines: +N added, -N removed, A:B a
-                      run; as --source numbers them (todo: the index's)
+                      run; as --source numbers them (todo: the index's; staged:
+                      +N the index's, -N the last commit's)
   --unstage           (stage) take the review back
   --undo FILE         (undo) what stage or discard answered with
   --only PATH         (apply) only this file of the patch, or PATH@2 for just
@@ -263,6 +271,8 @@ Options
   --text FILE         (places) the text to read places from
   --find TEXT         (grep) the text to look for: a capital letter in it makes
                       it match case
+  --all               (grep) every line the diffs show, removed and unchanged
+                      ones too, each place saying which side it is on
 ";
 
 fn work(f: Flags) -> Result<Value> {
@@ -348,7 +358,7 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         "repo": repo_json(&repo),
         "source": source_json(source),
         "commit": commit.map(|c| json!({
-            "id": c.id, "short": c.short, "subject": c.subject, "author": c.author, "when": c.when,
+            "id": c.id, "short": c.short, "subject": c.subject, "author": c.author, "when": c.when, "parent": c.parent,
         })),
         "files": files.iter().map(file_json).collect::<Vec<_>>(),
         "add": add,
@@ -402,6 +412,9 @@ fn do_diff(f: &Flags) -> Result<Value> {
     let dir = run::folder(&f.root()?)?;
     let source = &f.source;
     let is_show = matches!(source, Source::Show(_));
+    // The version compared to is the file on the disk, since the last commit
+    // and in what's left; what's reviewed and a commit have git's.
+    let on_disk = matches!(source, Source::Diff | Source::Todo);
     // Besides the listing, one file needs its diff, (since the last commit)
     // the two review diffs its lines' flags come from, and the versions git
     // has for the colours. All of it starts at once, guessed for a file that
@@ -428,7 +441,7 @@ fn do_diff(f: &Flags) -> Result<Value> {
     std::thread::scope(|s| -> Result<Value> {
         let _stop = Stop(&limit);
         let early = s.spawn(|| {
-            if !f.syntax || is_show {
+            if !f.syntax || !on_disk {
                 return None;
             }
             let text = std::fs::read(dir.join(&path)).ok().and_then(scan::text_of)?;
@@ -506,7 +519,7 @@ fn do_diff(f: &Flags) -> Result<Value> {
             let old_out = next();
             let old_text = if has_old { scan::shown(old_out) } else { None };
             let (new_text, early_spans) = match (source, early) {
-                (Source::Show(_), _) => {
+                (Source::Show(_) | Source::Staged, _) => {
                     let out = next();
                     (if has_new { scan::shown(out) } else { None }, None)
                 }
@@ -569,6 +582,8 @@ fn diff_json(
             l["reviewed"] = match (source, flags) {
                 (Source::Diff, Some(fl)) => fl.reviewed(raw.kind, raw.old, raw.new).map(Value::from).unwrap_or(Value::Null),
                 (Source::Todo, _) if raw.kind == '+' || raw.kind == '-' => Value::from(false),
+                // What's staged is reviewed, every line of it.
+                (Source::Staged, _) if raw.kind == '+' || raw.kind == '-' => Value::from(true),
                 _ => Value::Null,
             };
         }
@@ -612,6 +627,7 @@ fn changed_file(look: &Look, source: &Source, path: &str) -> Result<File> {
             Code::NoSuchFile,
             match source {
                 Source::Todo => format!("nothing is left to review in {path}"),
+                Source::Staged => format!("nothing in {path} is staged"),
                 _ => format!("nothing changed in {path}"),
             },
         )
@@ -717,7 +733,7 @@ fn do_check(f: &Flags) -> Result<Value> {
             "places": places.iter().map(|p| json!({
                 "file": p.file, "lines": [p.first, p.last], "code": p.code,
                 "replace_with": p.replace_with, "note": p.note,
-                "answered": p.replace_with.is_some() || p.note.is_some(),
+                "answered": p.answer().is_some() || p.note.is_some(),
             })).collect::<Vec<_>>(),
         }),
         proto::Message::Change { from, root, note, base, diff } => json!({
@@ -762,7 +778,7 @@ fn place_json(base: &std::path::Path, p: &proto::Place) -> Value {
         "at": at,
         "state": state,
         "note": p.note,
-        "answered": p.replace_with.is_some(),
+        "answered": p.answer().is_some(),
     })
 }
 
@@ -1113,9 +1129,16 @@ fn do_places(f: &Flags) -> Result<Value> {
         if found.is_empty() {
             continue;
         }
-        let note = note_of(line, &found);
-        for s in &found {
-            let Some((dir, top, rel)) = locate(&bases, &s.file) else { continue };
+        // Each place is the first of its names that is a file in one of the
+        // folders; the note is the line without the places as they were
+        // written.
+        let mut placed: Vec<(Spot, (String, String, String))> = Vec::new();
+        for s in found {
+            let Some((at, hit)) = s.names.iter().find_map(|(name, at)| locate(&bases, name).map(|hit| (*at, hit))) else { continue };
+            placed.push((Spot { names: vec![(String::new(), at)], ..s }, hit));
+        }
+        let note = note_of(line, &placed.iter().map(|(s, _)| s).cloned().collect::<Vec<_>>());
+        for (s, (dir, top, rel)) in placed {
             if !seen.insert((dir.clone(), rel.clone(), s.first, s.last)) {
                 continue;
             }
@@ -1131,56 +1154,123 @@ fn do_places(f: &Flags) -> Result<Value> {
     Ok(json!({ "rift": 1, "kind": "places", "places": out, "error": Value::Null }))
 }
 
-/// One `file:line` in a line of text, and where it was in that line.
-#[derive(Debug, PartialEq)]
+/// One `file:line` in a line of text: the names it may be read as (the
+/// longest first, each with where it starts in the line), its lines, and
+/// where it ends.
+#[derive(Debug, Clone, PartialEq)]
 struct Spot {
-    file: String,
+    names: Vec<(String, usize)>,
     first: u32,
     last: u32,
-    start: usize,
     end: usize,
 }
 
-/// The `file:line` places in one line of text.
+impl Spot {
+    fn start(&self) -> usize {
+        self.names.first().map(|(_, at)| *at).unwrap_or(self.end)
+    }
+}
+
+/// Where a word of text ends: at a space or one of the characters that
+/// wrap a name rather than belong to it.
+fn stops(c: char) -> bool {
+    c.is_whitespace() || "`'\"()[]<>,;|*".contains(c)
+}
+
+/// The `file:line` places in one line of text. A name may have spaces in it
+/// (`my file.ts:12`), so each place also offers the words before it, up to
+/// three, as longer names; the first that is a file in a folder is the one.
 fn spots(line: &str) -> Vec<Spot> {
-    let stop = |c: char| c.is_whitespace() || "`'\"()[]<>,;|*".contains(c);
     let mut out = Vec::new();
+    let mut words: Vec<(usize, usize)> = Vec::new();
     let mut from: Option<usize> = None;
     // Walked by characters, so a separator that takes several bytes (a
     // no-break space) can't put an offset inside a character.
-    for (i, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
-        if !stop(c) {
+    let mut chars = line.char_indices().chain(std::iter::once((line.len(), ' '))).peekable();
+    while let Some((i, c)) = chars.next() {
+        if !stops(c) {
             from.get_or_insert(i);
             continue;
         }
         let Some(start) = from.take() else { continue };
-        let word = line[start..i].trim_end_matches(['.', ':', '!', '?']);
-        if word.is_empty() || word.contains("://") {
+        let mut word = line[start..i].trim_end_matches(['.', ':', '!', '?']);
+        let mut end = start + word.len();
+        // `app.ts(12,5)`: a name with its line (and column) in brackets.
+        if c == '(' {
+            if let Some(close) = line[i..].find(')') {
+                let inner = &line[i + 1..i + close];
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == ',') && !word.is_empty() {
+                    let numbers = inner.split(',').next().unwrap_or("");
+                    if numbers.chars().all(|c| c.is_ascii_digit()) {
+                        let joined = format!("{word}:{numbers}");
+                        if let Some((file, first, last)) = spot(&joined) {
+                            let names = with_words_before(line, &words, start, &file);
+                            out.push(Spot { names, first, last, end: i + close + 1 });
+                            while chars.peek().is_some_and(|&(j, _)| j <= i + close) {
+                                chars.next();
+                            }
+                            words.push((start, end));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if word.is_empty() {
+            continue;
+        }
+        if word.contains("://") {
+            words.push((start, end));
             continue;
         }
         if let Some((file, first, last)) = spot(word) {
-            out.push(Spot { file, first, last, start, end: start + word.len() });
+            let names = with_words_before(line, &words, start, &file);
+            out.push(Spot { names, first, last, end });
+        } else {
+            // A trailing stop that was trimmed is still part of the gap.
+            word = &line[start..i];
+            end = start + word.len();
         }
+        words.push((start, end));
     }
     out
 }
 
-/// "src/app.ts:12", "src/app.ts:12-20", "src/app.ts:12:5", "src/app.ts#L12-L20".
+/// FILE as written at START, and with each of the (up to three) words
+/// right before it, one space between, as longer names: the longest first.
+fn with_words_before(line: &str, words: &[(usize, usize)], start: usize, file: &str) -> Vec<(String, usize)> {
+    let mut names = vec![(file.to_string(), start)];
+    let mut at = start;
+    for &(ws, we) in words.iter().rev().take(3) {
+        // Only words a single space away, and that look like part of a name.
+        if &line[we..at] != " " || line[ws..we].chars().any(|c| c == ':' || c == '\\') {
+            break;
+        }
+        at = ws;
+        names.push((format!("{}{}", &line[ws..start], file), ws));
+    }
+    names.reverse();
+    names
+}
+
+/// "src/app.ts:12", "src/app.ts:12-20", "src/app.ts:12:5", "src/app.ts#L12-L20",
+/// "odd:name.ts:12" (the first colon that leaves line numbers after it).
 fn spot(word: &str) -> Option<(String, u32, u32)> {
-    let (file, rest) = if let Some((file, rest)) = word.split_once("#L") {
-        (file, rest.replace("-L", "-"))
-    } else {
-        let at = word.find(':')?;
-        (&word[..at], word[at + 1..].replace("..", "-"))
-    };
-    // A file looks like one: a dot or a slash in its name, nothing odd.
-    if file.is_empty() || !(file.contains('.') || file.contains('/')) || file.contains(':') || file.contains('\\') {
+    if let Some((file, rest)) = word.split_once("#L") {
+        return place_in(file, &rest.replace("-L", "-"));
+    }
+    word.match_indices(':').find_map(|(at, _)| place_in(&word[..at], &word[at + 1..].replace("..", "-")))
+}
+
+/// FILE with REST ("12", "12-20", "12:5" (a column), "12:5-20:1") after
+/// it, when FILE looks like one: a dot or a slash in its name, nothing odd.
+fn place_in(file: &str, rest: &str) -> Option<(String, u32, u32)> {
+    if file.is_empty() || !(file.contains('.') || file.contains('/')) || file.contains('\\') {
         return None;
     }
     if file.chars().all(|c| c == '.' || c == '/') {
         return None;
     }
-    // "12", "12-20", "12:5" (a column), "12:5-20:1".
     let mut nums = rest.split(['-', '\u{2013}']);
     let first = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
     let last = match nums.next() {
@@ -1198,8 +1288,8 @@ fn note_of(line: &str, found: &[Spot]) -> Value {
     let mut rest = String::new();
     let mut at = 0usize;
     for s in found {
-        if s.start >= at && s.start <= line.len() {
-            rest.push_str(&line[at..s.start]);
+        if s.start() >= at && s.start() <= line.len() {
+            rest.push_str(&line[at..s.start()]);
             at = s.end.min(line.len());
         }
     }
@@ -1283,7 +1373,7 @@ mod tests {
 
     #[test]
     fn finds_the_places_a_line_of_text_names() {
-        let at = |line: &str| spots(line).into_iter().map(|s| (s.file, s.first, s.last)).collect::<Vec<_>>();
+        let at = |line: &str| spots(line).into_iter().map(|s| (s.names.last().unwrap().0.clone(), s.first, s.last)).collect::<Vec<_>>();
         assert_eq!(at("see src/app.ts:12 for it"), vec![("src/app.ts".into(), 12, 12)]);
         assert_eq!(at("- `src/parse.rs:10-14` \u{2014} off by one"), vec![("src/parse.rs".into(), 10, 14)]);
         assert_eq!(at("main.rs:3:7: error"), vec![("main.rs".into(), 3, 3)]);
@@ -1299,14 +1389,52 @@ mod tests {
         assert!(at("https://x.dev/a.rs:12").is_empty());
         assert!(at("note: this is fine").is_empty());
         assert!(at("a.rs:0").is_empty());
+        // The ways compilers, stack traces and editors write them.
+        assert_eq!(at("app.ts:12:5 - error TS2322"), vec![("app.ts".into(), 12, 12)]);
+        assert_eq!(at("app.ts(12,5): error TS2322"), vec![("app.ts".into(), 12, 12)]);
+        assert_eq!(at("src/app.ts(12)"), vec![("src/app.ts".into(), 12, 12)]);
+        assert_eq!(at("    at f (src/x.js:12:5)"), vec![("src/x.js".into(), 12, 12)]);
+        assert_eq!(at("    at Object.<anonymous> (/abs/dir/x.js:3:7)"), vec![("/abs/dir/x.js".into(), 3, 3)]);
+        // Addresses and ports aren't files.
+        assert!(at("listening on localhost:8080").is_empty());
+        assert!(at("http://host:3000/x and https://host:3000/app.ts:12").is_empty());
+        // A Windows path isn't one of ours.
+        assert!(at("C:\\x\\y.ts:12").is_empty());
+        // A name with a colon in it: the first colon that leaves numbers.
+        assert_eq!(at("odd:name.ts:12"), vec![("odd:name.ts".into(), 12, 12)]);
+        assert_eq!(at("a:b.ts:12:5"), vec![("a:b.ts".into(), 12, 12)]);
+        // The notes after a place stay out of it.
+        assert_eq!(at("app.ts:12: the x is unused (twice)"), vec![("app.ts".into(), 12, 12)]);
+    }
+
+    #[test]
+    fn a_name_with_spaces_offers_the_words_before_it_longest_first() {
+        let names = |line: &str| spots(line).into_iter().map(|s| s.names.into_iter().map(|(n, _)| n).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(names("see my file.ts:12 there"), vec![vec!["see my file.ts", "my file.ts", "file.ts"]]);
+        // Three words at most, each one space away, and not across a colon.
+        assert_eq!(names("a b c d e.ts:1"), vec![vec!["b c d e.ts", "c d e.ts", "d e.ts", "e.ts"]]);
+        assert_eq!(names("note: file.ts:1"), vec![vec!["file.ts"]]);
+        assert_eq!(names("two  spaces.ts:1"), vec![vec!["spaces.ts"]]);
+        assert_eq!(names("`my file.ts:3` here"), vec![vec!["my file.ts", "file.ts"]]);
+        assert_eq!(names("in my file.ts(3,1) too"), vec![vec!["in my file.ts", "my file.ts", "file.ts"]]);
+        // Where each name starts, for the note.
+        let s = spots("x my file.ts:1 y");
+        assert_eq!(s[0].names.iter().map(|(_, at)| *at).collect::<Vec<_>>(), vec![0, 2, 5]);
+        assert_eq!(s[0].end, 14);
     }
 
     #[test]
     fn a_places_note_is_the_rest_of_its_line() {
-        let note = |line: &str| note_of(line, &spots(line));
+        // (With the shortest name taken, as the note is when that's the file.)
+        let note = |line: &str| {
+            let found: Vec<Spot> = spots(line).into_iter().map(|s| Spot { names: vec![s.names.last().unwrap().clone()], ..s }).collect();
+            note_of(line, &found)
+        };
         assert_eq!(note("- `src/parse.rs:10` \u{2014} off by one"), Value::from("off by one"));
         assert_eq!(note("src/lib.rs:44-50: missing check"), Value::from("missing check"));
         assert_eq!(note("src/lib.rs:44"), Value::Null);
+        assert_eq!(note("app.ts(12,5): error TS2322: x is unused"), Value::from("error TS2322: x is unused"));
+        assert_eq!(note("    at f (src/x.js:12:5)"), Value::from("at f"));
     }
 }
 
@@ -1396,13 +1524,23 @@ fn do_discard(f: &Flags) -> Result<Value> {
     }))
 }
 
-/// What a stage, an unstage or a throw-away did, put back.
+/// What a stage, an unstage or a throw-away did, put back; `redo` is what
+/// the undo itself replaced, for `rift undo` to do it again.
 fn do_undo(f: &Flags) -> Result<Value> {
     let (repo, dir) = repo_of(f, "an undo is for a repository's files and index")?;
     let path = f.undo.clone().ok_or_else(|| Error::new(Code::BadArgs, "--undo names the undo to put back")
         .help("what rift stage or rift discard answered with"))?;
-    let files = review::undo(&repo, std::path::Path::new(&path))?;
-    Ok(json!({ "rift": 1, "kind": "undone", "root": dir.display().to_string(), "files": files, "error": Value::Null }))
+    let done = review::undo(&repo, Path::new(&path))?;
+    Ok(json!({
+        "rift": 1,
+        "kind": "undone",
+        "root": dir.display().to_string(),
+        "files": done.files,
+        // What the undo replaced, kept the same way: an undo of it does the
+        // thing again.
+        "redo": done.redo.display().to_string(),
+        "error": Value::Null,
+    }))
 }
 
 // ---------------------------------------------------------------- grep
@@ -1413,6 +1551,8 @@ const MAX_FOUND: usize = 1000;
 /// The lines the changes add (what the source compares) that have --find's
 /// text: as places the panel opens, each with its line as the note. Smart
 /// case, as ripgrep's: a capital letter in the text makes it match case.
+/// With --all, every line the diffs show counts (removed and unchanged ones
+/// too), and each place says which side it is on.
 fn do_grep(f: &Flags) -> Result<Value> {
     let text = f.find.clone().filter(|t| !t.is_empty()).ok_or_else(|| {
         Error::new(Code::BadArgs, "--find is the text to look for").help("in the lines the changes add: --find TODO")
@@ -1425,24 +1565,27 @@ fn do_grep(f: &Flags) -> Result<Value> {
     let has = |line: &str| if exact { line.contains(&want) } else { line.to_lowercase().contains(&want) };
     // What each folder's diff has, every folder at once; then in order, so
     // the thousandth place is the same one whatever finished first.
-    let source = &f.source;
-    let looked = run::each(f.roots.iter().map(|given| move || grep_root(given, source, &has)).collect());
+    let looked = run::each(f.roots.iter().map(|given| move || grep_root(given, f, &has)).collect());
     let mut places = Vec::new();
     let mut more = false;
     'roots: for root in looked {
         let Some((dir, top, found)) = root? else { continue };
-        for (file, n, line) in found {
+        for (file, n, side, line) in found {
             if places.len() >= MAX_FOUND {
                 more = true;
                 break 'roots;
             }
-            places.push(json!({
+            let mut place = json!({
                 "root": dir.display().to_string(),
                 "top": top.display().to_string(),
                 "file": file,
                 "lines": [n, n],
                 "note": line.trim().chars().take(200).collect::<String>(),
-            }));
+            });
+            if f.all {
+                place["side"] = Value::from(side.to_string());
+            }
+            places.push(place);
         }
     }
     Ok(json!({
@@ -1456,37 +1599,47 @@ fn do_grep(f: &Flags) -> Result<Value> {
 }
 
 /// One folder's finds: the added lines of its diff (and of its files nobody
-/// added yet) that HAS says yes to, as (path, line, text), sorted. None for a
-/// folder that isn't in a repository.
+/// added yet) that HAS says yes to, as (path, line, side, text), sorted by
+/// path and line; with --all, the removed and unchanged lines too (a removed
+/// line by its old number). None for a folder that isn't in a repository.
 #[allow(clippy::type_complexity)]
-fn grep_root(given: &str, source: &Source, has: &dyn Fn(&str) -> bool) -> Result<Option<(PathBuf, PathBuf, Vec<(String, u32, String)>)>> {
+fn grep_root(given: &str, f: &Flags, has: &dyn Fn(&str) -> bool) -> Result<Option<(PathBuf, PathBuf, Vec<(String, u32, char, String)>)>> {
+    let source = &f.source;
     let dir = run::folder(given)?;
+    let context = if f.all { format!("-U{}", f.context) } else { "-U0".to_string() };
     let more = |base: &str| -> Vec<Vec<String>> {
         let mut args: Vec<String> = match source {
             Source::Diff => vec!["diff".into(), base.to_string(), "-M".into()],
             Source::Todo => vec!["diff".into()],
+            Source::Staged => vec!["diff".into(), "--cached".into(), base.to_string(), "-M".into()],
             Source::Show(rev) => vec!["show".into(), "--format=".into(), "-M".into(), rev.clone()],
         };
-        for a in ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"] {
+        for a in ["--no-color", "--no-ext-diff", "--no-textconv", &context, "--src-prefix=a/", "--dst-prefix=b/"] {
             args.push(a.into());
         }
         vec![args]
     };
     let Some((repo, status, outs)) = scan::look_bare(&dir, &more)? else { return Ok(None) };
-    let out = need(outs.into_iter().next().expect("the diff answers")?, "git diff", &repo.top)?;
-    let mut found: Vec<(String, u32, String)> = Vec::new();
+    let out = outs.into_iter().next().expect("the diff answers")?;
+    // A commit that isn't there is said as scan says it, not as git does.
+    if let (Source::Show(rev), false) = (source, out.ok()) {
+        scan::commit_check(&repo, rev)?;
+    }
+    let out = need(out, "git diff", &repo.top)?;
+    let mut found: Vec<(String, u32, char, String)> = Vec::new();
     for (path, sides) in review::read(&out.out) {
         for h in &sides.hunks {
-            for l in h.lines.iter().filter(|l| l.kind == b'+') {
+            for l in h.lines.iter().filter(|l| f.all || l.kind == b'+') {
                 let line = String::from_utf8_lossy(&l.text);
                 if has(&line) {
-                    found.push((path.clone(), l.new.unwrap_or(0), line.into_owned()));
+                    let n = if l.kind == b'-' { l.old } else { l.new };
+                    found.push((path.clone(), n.unwrap_or(0), l.kind as char, line.into_owned()));
                 }
             }
         }
     }
     // A file nobody added yet: every line of it is added.
-    if !matches!(source, Source::Show(_)) {
+    if matches!(source, Source::Diff | Source::Todo) {
         for file in scan::status_files(&status).iter().filter(|x| x.untracked) {
             let Ok(bytes) = std::fs::read(repo.top.join(&file.path)) else { continue };
             if bytes.len() > 4 << 20 || bytes.contains(&0) {
@@ -1494,11 +1647,18 @@ fn grep_root(given: &str, source: &Source, has: &dyn Fn(&str) -> bool) -> Result
             }
             for (i, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
                 if has(line) {
-                    found.push((file.path.clone(), i as u32 + 1, line.to_string()));
+                    found.push((file.path.clone(), i as u32 + 1, '+', line.to_string()));
                 }
             }
         }
     }
-    found.sort();
+    // By path and line, a removed line before the added one that took its
+    // place, as a diff has them.
+    let rank = |side: char| match side {
+        '-' => 0,
+        '+' => 1,
+        _ => 2,
+    };
+    found.sort_by(|a, b| (&a.0, a.1, rank(a.2), &a.3).cmp(&(&b.0, b.1, rank(b.2), &b.3)));
     Ok(Some((dir, repo.top.clone(), found)))
 }

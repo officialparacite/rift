@@ -1,11 +1,12 @@
 //! What changed, and in which files.
 //!
-//! Three sources, the panel's three views: everything not committed yet
+//! Four sources, the panel's four views: everything not committed yet
 //! (`diff`: the last commit against the files, the way `git diff HEAD` and
 //! `hunk diff` show it), what's left to review (`todo`: the index against the
-//! files, `git diff`, since reviewed is staged), and one commit's own change
-//! (`show`, the way `git show` and `hunk show` do). All of it comes straight
-//! out of git.
+//! files, `git diff`, since reviewed is staged), what's reviewed (`staged`:
+//! the last commit against the index, `git diff --cached`), and one commit's
+//! own change (`show`, the way `git show` and `hunk show` do). All of it
+//! comes straight out of git.
 //!
 //! Every git command that doesn't need another's answer runs side by side
 //! (`look`): where the top is, what the status says and the diffs the counts
@@ -62,6 +63,8 @@ pub struct Commit {
     pub subject: String,
     pub author: String,
     pub when: String,
+    /// Its first parent; None for a repository's first commit.
+    pub parent: Option<String>,
 }
 
 /// Which change Rift is looking at.
@@ -71,6 +74,8 @@ pub enum Source {
     Diff,
     /// What's left to review: the index against the files.
     Todo,
+    /// What's reviewed: the last commit against the index.
+    Staged,
     /// One commit's own change.
     Show(String),
 }
@@ -80,6 +85,7 @@ impl Source {
         match self {
             Source::Diff => "diff",
             Source::Todo => "todo",
+            Source::Staged => "staged",
             Source::Show(_) => "show",
         }
     }
@@ -307,8 +313,13 @@ fn listing_jobs(source: &Source, base: &str) -> Vec<Vec<String>> {
             crate::review::diff_args("A", base, &[]),
             crate::review::diff_args("B", base, &[]),
         ],
+        Source::Staged => vec![
+            s(&["diff", "--cached", "-M", base, "--name-status", "-z"]),
+            s(&["diff", "--cached", "-M", base, "--numstat", "-z"]),
+            crate::review::diff_args("A", base, &[]),
+        ],
         Source::Show(rev) => vec![
-            s(&["show", "-s", "--format=%H%x00%h%x00%s%x00%an%x00%aI", rev]),
+            s(&["show", "-s", "--format=%H%x00%h%x00%s%x00%an%x00%aI%x00%P", rev]),
             s(&["show", "--format=", "--name-status", "-z", rev]),
             s(&["show", "--format=", "--numstat", "-z", rev]),
         ],
@@ -345,6 +356,42 @@ fn listing_of(source: &Source, repo: &Repo, status: &str, outs: Vec<Result<Out>>
                     f.reviewed = Some(reviewed);
                 }
             }
+            Ok((files, None))
+        }
+        Source::Staged => {
+            // What's reviewed: the index against the last commit, each file
+            // as `git diff --cached` names it, and every changed line counts
+            // as reviewed. `todo` still says whether some of the file isn't.
+            let names = need(next()?, "git diff", &repo.top)?;
+            let mut files = name_status(&names.text());
+            let mut stats = HashMap::new();
+            let out = next()?;
+            if out.ok() {
+                numstat(&out.text(), &mut stats);
+            }
+            let a = need(next()?, "git diff", &repo.top)?;
+            let reviewed = crate::review::read(&a.out);
+            let now = status_files(status);
+            for f in &mut files {
+                if let Some(&(add, del, binary)) = stats.get(&f.path) {
+                    f.add = add;
+                    f.del = del;
+                    f.binary = binary;
+                }
+                f.staged = true;
+                if let Some(s) = now.iter().find(|s| s.path == f.path) {
+                    f.todo = s.todo;
+                    // A conflict's index entries aren't a review: git's to settle.
+                    f.conflict = s.conflict;
+                    f.staged = !s.conflict;
+                }
+                if !f.binary {
+                    let n = reviewed.get(&f.path).map(|s| s.del.len() + s.add.len()).unwrap_or(0);
+                    f.changed = Some(n);
+                    f.reviewed = Some(n);
+                }
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
             Ok((files, None))
         }
         Source::Show(rev) => {
@@ -556,19 +603,61 @@ fn new_file_lines(path: &Path) -> (u32, bool) {
 fn commit_of(repo: &Repo, rev: &str, out: Result<Out>) -> Result<Commit> {
     let out = out?;
     if !out.ok() {
-        return Err(Error::new(Code::NoSuchFile, format!("no such commit: {rev}"))
-            .help("a commit, a branch or a tag; HEAD is the last commit")
-            .at(repo.top.display().to_string()));
+        return Err(no_commit(repo, rev));
     }
     let text = out.text();
     let mut parts = text.trim_end().split('\0');
-    Ok(Commit {
+    let mut commit = Commit {
         id: parts.next().unwrap_or("").to_string(),
         short: parts.next().unwrap_or("").to_string(),
         subject: parts.next().unwrap_or("").to_string(),
         author: parts.next().unwrap_or("").to_string(),
         when: parts.next().unwrap_or("").to_string(),
-    })
+        parent: None,
+    };
+    commit.parent = parts.next().unwrap_or("").split(' ').next().filter(|p| !p.is_empty()).map(str::to_string);
+    Ok(commit)
+}
+
+/// Says, as `look` would, when REV names no commit: for a read that found
+/// out from a diff's failure, and wants the same words.
+pub fn commit_check(repo: &Repo, rev: &str) -> Result<()> {
+    let out = git(&repo.top, &["show", "-s", "--format=%H", rev])?;
+    if out.ok() {
+        return Ok(());
+    }
+    Err(no_commit(repo, rev))
+}
+
+/// Why REV names no commit: `X~N` further back than X's line of commits
+/// goes says so, and how many there are; anything else is no such commit.
+fn no_commit(repo: &Repo, rev: &str) -> Error {
+    let at = repo.top.display().to_string();
+    if let Some((from, back)) = steps_back(rev) {
+        let count = git(&repo.top, &["rev-list", "--count", "--first-parent", from]);
+        if let Ok(out) = count {
+            if let Some(n) = out.ok().then(|| out.text().trim().parse::<u64>().ok()).flatten() {
+                if back >= n {
+                    return Error::new(Code::NoCommit, "no commit that far back")
+                        .help(format!("it has {n} commit{}", if n == 1 { "" } else { "s" }))
+                        .at(at);
+                }
+            }
+        }
+    }
+    Error::new(Code::NoCommit, format!("no such commit: {rev}"))
+        .help("a commit, a branch or a tag; HEAD is the last commit")
+        .at(at)
+}
+
+/// "HEAD~2" as ("HEAD", 2), "main~" as ("main", 1); None for anything else.
+fn steps_back(rev: &str) -> Option<(&str, u64)> {
+    let (from, back) = rev.rsplit_once('~')?;
+    if from.is_empty() || from.contains(['~', '^', ':', '@']) {
+        return None;
+    }
+    let back = if back.is_empty() { 1 } else { back.parse::<u64>().ok()? };
+    Some((from, back))
 }
 
 /// `--name-status -z`: a letter (R and C with a score), then the path, or
@@ -605,6 +694,7 @@ pub(crate) fn name_status(text: &str) -> Vec<File> {
                 'D' => 'D',
                 'R' => 'R',
                 'C' => 'A',
+                'U' => 'U',
                 _ => 'M',
             },
             add: 0,
@@ -637,16 +727,19 @@ pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>
     let ctx = format!("-U{context}");
     let mut args: Vec<String> = Vec::new();
     match source {
-        Source::Diff | Source::Todo => {
+        Source::Diff | Source::Todo | Source::Staged => {
             args.push("diff".into());
-            if matches!(source, Source::Diff) {
+            if matches!(source, Source::Staged) {
+                args.push("--cached".into());
+            }
+            if !matches!(source, Source::Todo) {
                 args.extend([base.to_string(), "-M".into()]);
             }
             for a in [ctx.as_str(), "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--"] {
                 args.push(a.into());
             }
             args.push(literal(path));
-            if let (Source::Diff, Some(old)) = (source, old) {
+            if let (Source::Diff | Source::Staged, Some(old)) = (source, old) {
                 args.push(literal(old));
             }
         }
@@ -701,6 +794,7 @@ pub fn version_args(source: &Source, base: &str, path: &str, old_path: &str) -> 
     match source {
         Source::Diff => (show(format!("{base}:{old_path}")), None),
         Source::Todo => (show(format!(":{path}")), None),
+        Source::Staged => (show(format!("{base}:{old_path}")), show(format!(":{path}"))),
         Source::Show(rev) => (show(format!("{rev}^:{old_path}")), show(format!("{rev}:{path}"))),
     }
 }
@@ -711,6 +805,7 @@ pub fn has_versions(repo: &Repo, source: &Source, file: &File) -> (bool, bool) {
     match source {
         Source::Diff => (!(repo.initial || file.untracked || file.status == 'A'), file.status != 'D'),
         Source::Todo => (!file.untracked, file.status != 'D'),
+        Source::Staged => (!(repo.initial || file.status == 'A'), file.status != 'D'),
         Source::Show(_) => (file.status != 'A', file.status != 'D'),
     }
 }
@@ -860,5 +955,20 @@ mod tests {
         let show = file_diff_args(&Source::Show("abc".into()), "HEAD", "n", Some("o"), 3);
         assert_eq!(show[0], "show");
         assert_eq!(show[show.len() - 4..], ["abc", "--", ":(literal)n", ":(literal)o"]);
+        // What's reviewed is the index against the last commit: --cached, and
+        // a rename by both names too.
+        let staged = file_diff_args(&Source::Staged, "HEAD", "n", Some("o"), 3);
+        assert_eq!(staged[..4], ["diff", "--cached", "HEAD", "-M"]);
+        assert_eq!(staged[staged.len() - 2..], [":(literal)n", ":(literal)o"]);
+    }
+
+    #[test]
+    fn a_rev_that_steps_back_says_from_where_and_how_far() {
+        assert_eq!(steps_back("HEAD~2"), Some(("HEAD", 2)));
+        assert_eq!(steps_back("main~"), Some(("main", 1)));
+        assert_eq!(steps_back("HEAD~0"), Some(("HEAD", 0)));
+        for other in ["HEAD", "abc123", "HEAD^", "HEAD~2^", "HEAD~x", "~3", "HEAD@{1}~2", "a:b~1"] {
+            assert_eq!(steps_back(other), None, "{other}");
+        }
     }
 }

@@ -42,6 +42,7 @@ ENV = {
 ALLOWED = {
     "commit.parent": "scan --source show: the commit's parent (contract 2)",
     "no_commit": "a bad --rev answers no_commit, with its own words (contract 2)",
+    "grep.no_commit": "grep --source show with a bad --rev answers no_commit instead of git's usage line (contract 2, applied to grep)",
     "undo.redo": "rift undo answers redo (contract 4)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
@@ -251,6 +252,9 @@ def strip_allowed(old_out, new_out, note):
             allowed_used["no_commit"] += 1
             changed = True
 
+    if isinstance(n, dict) and isinstance(o, dict) and note.startswith("grep") and o.get("code") == "git_failed" and n.get("code") == "no_commit":
+        allowed_used["grep.no_commit"] += 1
+        return old_out, old_out
     if isinstance(n, dict):
         for root in n.get("roots", []) or []:
             if isinstance(root, dict):
@@ -450,9 +454,9 @@ def main():
 
         # grep.
         for name, r in repos.items():
-            for src in sources[:4]:
+            for src in sources:
                 for word in ["a", "TWO", "x", "e", "hit"]:
-                    read_cmds(old, new, name, ["grep", "--root", r, "--find", word, *src])
+                    read_cmds(old, new, f"grep {name}", ["grep", "--root", r, "--find", word, *src])
         read_cmds(old, new, "grep many", ["grep", "--root", api, "--root", big, "--root", plain, "--find", "hit"])
         read_cmds(old, new, "grep many", ["grep", "--root", big, "--root", nope, "--find", "hit"])
         read_cmds(old, new, "grep many", ["grep", "--root", nope, "--root", big, "--find", "hit"])

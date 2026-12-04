@@ -232,6 +232,39 @@ try:
 
     ok("a commit: what it changed, and the diff of one file in it (the first commit too)", check_commit)
 
+    def check_show_end():
+        # Where the commits end: each commit names its parent (the first has
+        # none), and a --rev further back than the repository goes says so,
+        # with how many commits there are; any other bad --rev is no commit.
+        two = os.path.join(TMP, "two-commits")
+        os.makedirs(two)
+        git(two, "init", "-q", "-b", "main", ".")
+        write(f"{two}/a.txt", "a\n")
+        git(two, "add", "-A")
+        git(two, "commit", "-qm", "one")
+        root_id = git(two, "rev-parse", "HEAD").strip()
+        write(f"{two}/a.txt", "a\nb\n")
+        git(two, "commit", "-qam", "two")
+        head = one_root("--root", two, "--source", "show")
+        assert head["commit"]["parent"] == root_id, head["commit"]
+        older = one_root("--root", two, "--source", "show", "--rev", "HEAD~1")
+        assert older["commit"]["id"] == root_id and older["commit"]["parent"] is None, older["commit"]
+        for rev in ["HEAD~2", "HEAD~9", "main~2"]:
+            bad = one_root("--root", two, "--source", "show", "--rev", rev)
+            assert bad["ok"] is False and bad["error"]["code"] == "no_commit", (rev, bad)
+            assert bad["error"]["message"] == "no commit that far back", (rev, bad["error"])
+            assert bad["error"]["help"] == "it has 2 commits", (rev, bad["error"])
+        bad = one_root("--root", two, "--source", "show", "--rev", "nosuchrev")
+        assert bad["error"]["code"] == "no_commit" and bad["error"]["message"] == "no such commit: nosuchrev", bad["error"]
+        e = rift("diff", "--root", two, "--path", "a.txt", "--source", "show", "--rev", "HEAD~5", code=1)
+        assert e["code"] == "no_commit" and e["message"] == "no commit that far back", e
+        e = rift("grep", "--root", two, "--find", "a", "--source", "show", "--rev", "HEAD~5", code=1)
+        assert e["code"] == "no_commit", e
+        one = one_root("--root", repo, "--source", "show", "--rev", "HEAD~1")
+        assert one["error"]["code"] == "no_commit" and one["error"]["help"] == "it has 1 commit", one["error"]
+
+    ok("show: each commit names its parent, and a --rev past the first commit says so with the count", check_show_end)
+
     # ---------------------------------------------------------------- odd files
     def check_odd():
         write(f"{repo}/with space.md", "a\n")
@@ -389,7 +422,7 @@ try:
             (("scan", "--root", repo, "--context"), "bad_args"),
             (("scan", "--root", repo, "--context", "ten"), "bad_args"),
             (("diff", "--root", repo, "--path", "keep.txt"), "no_such_file"),
-            (("diff", "--root", repo, "--path", "src/main.rs", "--source", "show", "--rev", "nosuchrev"), "no_such_file"),
+            (("diff", "--root", repo, "--path", "src/main.rs", "--source", "show", "--rev", "nosuchrev"), "no_commit"),
             (("scan", "--root", f"{repo}/keep.txt"), None),
         ]:
             out = rift(*args, code=1) if code else rift(*args)
@@ -1351,6 +1384,304 @@ try:
         assert (len(out["places"]), out["more"]) == (1000, True), (len(out["places"]), out["more"])
 
     ok("grep: the added lines that have some text (smart case), in what's compared, new files too, 1000 at most", check_grep)
+
+    def check_grep_all():
+        # --all: every line the diffs show, removed and unchanged ones too,
+        # each saying which side it is on; a removed line by its old number.
+        r = review_repo("grep-all")
+        write(f"{r}/a.txt", "".join(f"line {i}\n" for i in range(1, 11)))
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/a.txt", "line 1\nline 2\nline 3\nline 4\nLINE 5\nline 6\nline 7\nline 8\nline 9\nline 10\n")
+        write(f"{r}/new.txt", "fresh line\n")
+        got = lambda *a: [(p["file"], p["lines"], p.get("side"), p["note"]) for p in rift("grep", "--root", r, *a)["places"]]
+        plain = got("--find", "line")
+        assert plain == [("a.txt", [5, 5], None, "LINE 5"), ("new.txt", [1, 1], None, "fresh line")], plain
+        every = got("--find", "line", "--all")
+        assert every == [("a.txt", [2, 2], " ", "line 2"), ("a.txt", [3, 3], " ", "line 3"), ("a.txt", [4, 4], " ", "line 4"),
+                         ("a.txt", [5, 5], "-", "line 5"), ("a.txt", [5, 5], "+", "LINE 5"),  # the removed line first, as a diff has them
+                         ("a.txt", [6, 6], " ", "line 6"), ("a.txt", [7, 7], " ", "line 7"), ("a.txt", [8, 8], " ", "line 8"),
+                         ("new.txt", [1, 1], "+", "fresh line")], every
+        # Smart case still: "line 5" finds both sides of that line.
+        assert got("--find", "line 5", "--all") == [("a.txt", [5, 5], "-", "line 5"), ("a.txt", [5, 5], "+", "LINE 5")]
+        assert got("--find", "LINE 5", "--all") == [("a.txt", [5, 5], "+", "LINE 5")]
+        # --context says how far around, as it does for diff.
+        assert [x[1][0] for x in got("--find", "line", "--all", "--context", "1")] == [4, 5, 5, 6, 1]
+        # In todo and show too.
+        git(r, "add", "a.txt")
+        assert got("--find", "line 5", "--all", "--source", "todo") == [], "staged: nothing left"
+        assert [x[2] for x in got("--find", "line 5", "--all", "--source", "staged")] == ["-", "+"]
+        git(r, "commit", "-qm", "two")
+        assert [x[2] for x in got("--find", "line", "--all", "--source", "show")] == [" ", " ", " ", "-", "+", " ", " ", " "]
+
+    ok("grep --all: every line the diffs show, with its side, removed lines by their old numbers", check_grep_all)
+
+    def check_staged():
+        # A fourth view, what's reviewed: the last commit against the index.
+        r = review_repo("staged")
+        write(f"{r}/a.txt", "".join(f"{i}\n" for i in range(1, 11)))
+        write(f"{r}/old.txt", "same text\nsecond line\nthird\n")
+        write(f"{r}/gone.txt", "g\n")
+        with open(f"{r}/bin.dat", "wb") as fh:
+            fh.write(b"\x00\x01")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/a.txt", "1\nTWO\n3\n4\n5\nsix\n7\n8\nnine\n10\neleven\n")
+        write(f"{TMP2}/staged.diff", "--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-2\n+TWO\n@@ -9 +9 @@\n-9\n+nine\n")
+        git(r, "apply", "--cached", "--unidiff-zero", f"{TMP2}/staged.diff")
+        git(r, "mv", "old.txt", "new.txt")
+        write(f"{r}/new.txt", "same text\nsecond line\nthird\nfourth\n")
+        git(r, "add", "new.txt")
+        write(f"{r}/new.txt", "same text\nsecond line\nthird\nfourth\nfifth\n")
+        os.remove(f"{r}/gone.txt")
+        git(r, "add", "gone.txt")
+        write(f"{r}/fresh.txt", "f\n")
+        git(r, "add", "fresh.txt")
+        with open(f"{r}/bin.dat", "ab") as fh:
+            fh.write(b"\x02")
+        git(r, "add", "bin.dat")
+        write(f"{r}/untouched.txt", "zzz untracked\n")
+        root = one_root("--root", r, "--source", "staged")
+        assert root["source"] == {"kind": "staged", "rev": None}, root["source"]
+        f = by_path(root)
+        assert set(f) == {"a.txt", "new.txt", "gone.txt", "fresh.txt", "bin.dat"}, sorted(f)
+        a = f["a.txt"]
+        assert (a["status"], a["add"], a["del"], a["staged"], a["todo"], a["changed"], a["reviewed"]) == ("M", 2, 2, True, True, 4, 4), a
+        n = f["new.txt"]
+        assert (n["status"], n["old_path"], n["add"], n["del"], n["todo"], n["changed"], n["reviewed"]) == ("R", "old.txt", 1, 0, True, 1, 1), n
+        assert (f["gone.txt"]["status"], f["gone.txt"]["todo"], f["gone.txt"]["del"]) == ("D", False, 1), f["gone.txt"]
+        assert (f["fresh.txt"]["status"], f["fresh.txt"]["untracked"], f["fresh.txt"]["todo"]) == ("A", False, False), f["fresh.txt"]
+        assert f["bin.dat"]["binary"] and f["bin.dat"]["changed"] is None and f["bin.dat"]["staged"], f["bin.dat"]
+        assert (root["add"], root["del"]) == (4, 3), (root["add"], root["del"])
+        # Its diff: HEAD against the index, every changed line reviewed.
+        d = rift("diff", "--root", r, "--path", "a.txt", "--source", "staged")
+        got = [(l["kind"], l["old"], l["new"], l["text"], l["reviewed"]) for h in d["hunks"] for l in h["lines"] if l["kind"] in "+-"]
+        assert got == [("-", 2, None, "2", True), ("+", None, 2, "TWO", True), ("-", 9, None, "9", True), ("+", None, 9, "nine", True)], got
+        assert all(l["reviewed"] is None for h in d["hunks"] for l in h["lines"] if l["kind"] == " ")
+        assert d["file"]["reviewed"] == 4 and d["source"]["kind"] == "staged", d["file"]
+        # Coloured from the index's text, not the file's: the file's "six" isn't in it.
+        assert "six" not in d["patch"] and "eleven" not in d["patch"], d["patch"]
+        moved = rift("diff", "--root", r, "--path", "new.txt", "--source", "staged")
+        assert moved["file"]["old_path"] == "old.txt" and lines_of(moved)[-1] == ("+", None, 4, "fourth"), lines_of(moved)
+        assert rift("diff", "--root", r, "--path", "untouched.txt", "--source", "staged", code=1)["code"] == "no_such_file"
+        e = rift("diff", "--root", r, "--path", "untouched.txt", "--source", "staged", code=1)
+        assert e["message"] == "nothing in untouched.txt is staged", e
+        # grep looks through the staged diff's lines.
+        places = rift("grep", "--root", r, "--find", "nine", "--source", "staged")["places"]
+        assert [(p["file"], p["lines"]) for p in places] == [("a.txt", [9, 9])], places
+        assert rift("grep", "--root", r, "--find", "zzz", "--source", "staged")["places"] == [], "an untracked file isn't staged"
+        # Taking a review back from staged: +N is the index's line, -N the last
+        # commit's. The added "nine" alone leaves 9's removal reviewed.
+        out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "+9", "--unstage", "--source", "staged")
+        assert out["kind"] == "unstaged" and out["files"] == ["a.txt"] and out["undo"], out
+        assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n10\n", cached(r, "a.txt")
+        out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-9", "--unstage", "--source", "staged")
+        assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
+        out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-2", "--unstage", "--source", "staged")
+        assert cached(r, "a.txt") == b"1\n2\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
+        rift("undo", "--root", r, "--undo", out["undo"])
+        # From diff, +9 would have been the file's line 9 ("nine" is the file's line 9 too here): the same.
+        # Every staged line picked: the whole file, back to the last commit.
+        rift("stage", "--root", r, "--path", "a.txt", "--lines", "-2,+2", "--unstage", "--source", "staged")
+        assert git(r, "diff", "--cached", "--name-only", "--", "a.txt") == "", git(r, "diff", "--cached")
+        assert "a.txt" not in by_path(one_root("--root", r, "--source", "staged")), "nothing of it is staged now"
+        # Whole files, as from diff: a rename by both names.
+        out = rift("stage", "--root", r, "--path", "new.txt", "--path", "gone.txt", "--unstage", "--source", "staged")
+        assert sorted(out["files"]) == ["gone.txt", "new.txt", "old.txt"], out
+        st = git(r, "status", "--porcelain=v1")
+        assert " D old.txt" in st and "?? new.txt" in st and " D gone.txt" in st, st
+        # Nothing is thrown away from staged, and nothing more is staged from it.
+        e = rift("discard", "--root", r, "--path", "fresh.txt", "--source", "staged", code=1)
+        assert (e["code"], e["message"], e["help"]) == ("bad_args", "a staged change is reviewed: Rift never throws it away", "m takes the review back first"), e
+        e = rift("discard", "--root", r, "--path", "fresh.txt", "--lines", "+1", "--source", "staged", code=1)
+        assert e["code"] == "bad_args" and "never throws it away" in e["message"], e
+        assert rift("stage", "--root", r, "--path", "fresh.txt", "--source", "staged", code=1)["code"] == "bad_args"
+        assert git(r, "status", "--porcelain=v1", "--", "fresh.txt") == "A  fresh.txt\n"
+        # A conflict shows as one, unreviewed, and is refused as everywhere.
+        c = review_repo("staged-conflict")
+        write(f"{c}/x.txt", "base\n")
+        git(c, "add", "-A")
+        git(c, "commit", "-qm", "base")
+        git(c, "checkout", "-qb", "side")
+        write(f"{c}/x.txt", "side\n")
+        git(c, "commit", "-qam", "side")
+        git(c, "checkout", "-q", "main")
+        write(f"{c}/x.txt", "main\n")
+        git(c, "commit", "-qam", "main")
+        subprocess.run(["git", "merge", "side"], cwd=c, env=ENV, capture_output=True)
+        u = by_path(one_root("--root", c, "--source", "staged"))["x.txt"]
+        assert (u["status"], u["conflict"], u["staged"], u["todo"]) == ("U", True, False, True), u
+        assert rift("stage", "--root", c, "--path", "x.txt", "--unstage", "--source", "staged", code=1)["code"] == "conflict"
+        # A repository with no commit: staged is the index against nothing.
+        i = review_repo("staged-initial")
+        write(f"{i}/a.txt", "a\nb\n")
+        write(f"{i}/b.txt", "b\n")
+        git(i, "add", "a.txt")
+        f = by_path(one_root("--root", i, "--source", "staged"))
+        assert set(f) == {"a.txt"} and (f["a.txt"]["status"], f["a.txt"]["add"], f["a.txt"]["reviewed"]) == ("A", 2, 2), f
+        assert lines_of(rift("diff", "--root", i, "--path", "a.txt", "--source", "staged")) == [("+", None, 1, "a"), ("+", None, 2, "b")]
+        assert "staged (what's reviewed)" in rift("scan", "--root", r, "--source", "sideways", code=1)["help"]
+
+    ok("staged: the last commit against the index as a fourth view; its diff all reviewed; unstaging from it by the index's numbers; nothing thrown away", check_staged)
+
+    def check_redo():
+        # An undo answers with a redo: the same snapshot the other way round,
+        # so undoing it does the thing again, and that answers a redo too.
+        r = review_repo("redo")
+        write(f"{r}/a.txt", "1\n2\n3\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/a.txt", "1\nTWO\n3\nfour\n")
+        out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "+4")
+        assert cached(r, "a.txt") == b"1\n2\n3\nfour\n"
+        undone = rift("undo", "--root", r, "--undo", out["undo"])
+        assert undone["files"] == ["a.txt"] and os.path.exists(undone["redo"]), undone
+        assert cached(r, "a.txt") == b"1\n2\n3\n", "undone"
+        redone = rift("undo", "--root", r, "--undo", undone["redo"])
+        assert redone["kind"] == "undone" and redone["files"] == ["a.txt"] and redone["redo"], redone
+        assert cached(r, "a.txt") == b"1\n2\n3\nfour\n", "redone"
+        assert not os.path.exists(undone["redo"]), "a redo is taken once too"
+        again = rift("undo", "--root", r, "--undo", redone["redo"])
+        assert cached(r, "a.txt") == b"1\n2\n3\n", "and back again"
+        # A redo over something newer is refused like an undo.
+        git(r, "add", "a.txt")
+        e = rift("undo", "--root", r, "--undo", again["redo"], code=1)
+        assert e["code"] == "changed", e
+        git(r, "reset", "-q", "a.txt")
+        # A throw-away's redo brings the file's bytes back, mode included.
+        write(f"{r}/s.sh", "#!/bin/sh\necho hi\n")
+        os.chmod(f"{r}/s.sh", 0o755)
+        gone = rift("discard", "--root", r, "--path", "s.sh")
+        back = rift("undo", "--root", r, "--undo", gone["undo"])
+        assert os.path.exists(f"{r}/s.sh")
+        rift("undo", "--root", r, "--undo", back["redo"])
+        assert not os.path.exists(f"{r}/s.sh"), "thrown away again"
+        rift("undo", "--root", r, "--undo", rift("undo", "--root", r, "--undo", back["redo"], code=1) and gone["undo"], code=1)
+        # A kept change (a patch) goes back and forth exactly: CRLF and no
+        # newline at the end included.
+        with open(f"{r}/win.txt", "wb") as fh:
+            fh.write(b"one\r\ntwo\r\nthree\r\n")
+        with open(f"{r}/open.txt", "wb") as fh:
+            fh.write(b"one\ntwo\nthree")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "endings")
+        m = {"rift": 1, "places": [
+            {"file": "win.txt", "lines": [2, 2], "code": "two", "replace_with": "TWO\nand a half"},
+            {"file": "open.txt", "lines": [3, 3], "code": "three", "replace_with": "THREE\nFOUR"}]}
+        done = rift("apply", "--root", r, "--message", msg(m, "redo-endings.json"))
+        after = (open(f"{r}/win.txt", "rb").read(), open(f"{r}/open.txt", "rb").read())
+        assert after == (b"one\r\nTWO\r\nand a half\r\nthree\r\n", b"one\ntwo\nTHREE\nFOUR"), after
+        rift("apply", "--root", r, "--patch", done["undo"], "--reverse")
+        assert (open(f"{r}/win.txt", "rb").read(), open(f"{r}/open.txt", "rb").read()) == (b"one\r\ntwo\r\nthree\r\n", b"one\ntwo\nthree")
+        assert git(r, "status", "--porcelain") == "", "back, byte for byte"
+        rift("apply", "--root", r, "--patch", done["undo"])
+        assert (open(f"{r}/win.txt", "rb").read(), open(f"{r}/open.txt", "rb").read()) == after, "and forth again"
+
+    ok("redo: an undo answers with its own undo; a patch goes back and forth exactly, CRLF and no last newline included", check_redo)
+
+    def check_detail():
+        # A place may list each of its lines (the detail); then the code
+        # edited in place is an answer, and the detail's kept lines are the
+        # place's text to find in the file.
+        r = review_repo("detail")
+        write(f"{r}/a.txt", "one\ntwo\nthree\nfour\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        detail = [{"kind": "removed", "old": 2, "new": None, "text": "old two", "reviewed": False},
+                  {"kind": "added", "old": None, "new": 2, "text": "two", "reviewed": False},
+                  {"kind": "same", "old": 3, "new": 3, "text": "three", "reviewed": None}]
+        place = lambda code, rw=None: {"rift": 1, "places": [
+            {"file": "a.txt", "lines": [2, 3], "code": code, "replace_with": rw, "note": None, "detail": detail}]}
+        # Unedited: the message points.
+        out = rift("check", "--message", msg(place("two\nthree"), "d1.json"))
+        assert out["places"][0]["answered"] is False, out
+        out = rift("patch", "--root", r, "--message", msg(place("two\nthree"), "d1.json"))
+        assert out["files"] == [] and out["places"][0]["state"] == "here", out
+        # Edited in place: the answer.
+        out = rift("check", "--message", msg(place("TWO\nthree"), "d2.json"))
+        assert out["places"][0]["answered"] is True, out
+        out = rift("patch", "--root", r, "--message", msg(place("TWO\nthree"), "d2.json"))
+        assert out["lands"] is True and out["patch"].endswith("@@ -2,2 +2,2 @@\n-two\n-three\n+TWO\n+three\n"), out["patch"]
+        done = rift("apply", "--root", r, "--message", msg(place("TWO\nthree"), "d2.json"))
+        assert open(f"{r}/a.txt").read() == "one\nTWO\nthree\nfour\n"
+        rift("apply", "--root", r, "--patch", done["undo"], "--reverse")
+        # replace_with still wins over an edited code.
+        rift("apply", "--root", r, "--message", msg(place("TWO\nthree", "deux\ntrois"), "d3.json"))
+        assert open(f"{r}/a.txt").read() == "one\ndeux\ntrois\nfour\n"
+        git(r, "checkout", "--", "a.txt")
+        # An empty edited code takes the lines out.
+        rift("apply", "--root", r, "--message", msg(place(""), "d4.json"))
+        assert open(f"{r}/a.txt").read() == "one\nfour\n"
+        git(r, "checkout", "--", "a.txt")
+        # The detail's lines moved: found by their text; changed: refused.
+        write(f"{r}/a.txt", "zero\none\ntwo\nthree\nfour\n")
+        out = rift("patch", "--root", r, "--message", msg(place("TWO\nthree"), "d2.json"))
+        assert out["places"][0]["state"] == "moved" and out["places"][0]["at"] == [3, 4], out["places"]
+        rift("apply", "--root", r, "--message", msg(place("TWO\nthree"), "d2.json"))
+        assert open(f"{r}/a.txt").read() == "zero\none\nTWO\nthree\nfour\n"
+        write(f"{r}/a.txt", "one\n2\n3\nfour\n")
+        e = rift("apply", "--root", r, "--message", msg(place("TWO\nthree"), "d2.json"), code=1)
+        assert e["code"] == "apply_failed", e
+        assert open(f"{r}/a.txt").read() == "one\n2\n3\nfour\n", "left alone"
+        git(r, "checkout", "--", "a.txt")
+        # A detail that doesn't fit its lines is refused, saying what doesn't fit.
+        off = place("two\nthree")
+        off["places"][0]["detail"] = [{"kind": "added", "old": None, "new": 2, "text": "two", "reviewed": False}]
+        for cmd in (("check",), ("patch", "--root", r), ("apply", "--root", r)):
+            e = rift(*cmd, "--message", msg(off, "d5.json"), code=1)
+            assert e["code"] == "bad_message" and "doesn't fit its lines" in e["message"], (cmd, e)
+            assert "2-3" in e["help"] and "[2]" in e["help"], e["help"]
+        assert open(f"{r}/a.txt").read() == "one\ntwo\nthree\nfour\n", "nothing moved"
+        bad_kind = place("two\nthree")
+        bad_kind["places"][0]["detail"] = [{"kind": "gone", "old": 2, "new": 2, "text": "two"}, {"kind": "same", "old": 3, "new": 3, "text": "three"}]
+        assert '"kind" is "gone"' in rift("check", "--message", msg(bad_kind, "d6.json"), code=1)["message"]
+        # Without a detail, an edited code is nothing to go on: the place only points.
+        plain = {"rift": 1, "places": [{"file": "a.txt", "lines": [2, 2], "code": "TWO", "replace_with": None}]}
+        assert rift("check", "--message", msg(plain, "d7.json"))["places"][0]["answered"] is False
+        assert rift("patch", "--root", r, "--message", msg(plain, "d7.json"))["files"] == []
+
+    ok("a place's detail: each line one by one, checked against its lines; an edited code is the answer, found by the detail's lines", check_detail)
+
+    def check_places_text():
+        # The ways an agent or a compiler writes a place, and what isn't one.
+        r = review_repo("places-text")
+        write(f"{r}/app.ts", "".join(f"line {i}\n" for i in range(1, 6)))
+        write(f"{r}/src/x.js", "x\ny\n")
+        write(f"{r}/my file.ts", "m\n")
+        write(f"{r}/odd:name.ts", "o\n")
+        write(f"{r}/y.ts", "y\n")
+        text = os.path.join(TMP2, "trace.txt")
+        write(text, (
+            "app.ts:12:5 - error TS2322: x is unused\n"
+            "app.ts(2,5): error TS2322: y is unused\n"
+            "    at f (src/x.js:1:5)\n"
+            f"    at g ({r}/src/x.js:2:9)\n"
+            "listening on localhost:8080 and http://host:3000/x\n"
+            "C:\\x\\y.ts:12 is on another machine\n"
+            "see my file.ts:1 and odd:name.ts:1 here\n"
+            "app.ts:99 is past the end\n"
+            "app.ts:3 twice on one line: app.ts:3, and app.ts:2 again\n"
+            "y.ts:1 \u2014 a note after the place\n"
+        ))
+        out = rift("places", "--root", r, "--text", text)
+        got = [(p["file"], p["lines"], p["note"]) for p in out["places"]]
+        assert got == [
+            ("app.ts", [12, 12], "error TS2322: x is unused"),
+            ("app.ts", [2, 2], "error TS2322: y is unused"),
+            ("src/x.js", [1, 1], "at f"),
+            ("src/x.js", [2, 2], "at g"),
+            ("my file.ts", [1, 1], "see and here"),
+            ("odd:name.ts", [1, 1], "see and here"),
+            ("app.ts", [99, 99], "is past the end"),
+            ("app.ts", [3, 3], "twice on one line:, and again"),
+            ("y.ts", [1, 1], "a note after the place"),
+        ], got
+        # (localhost:8080, http://host:3000/x and C:\x\y.ts:12 are no places; a
+        # place named twice, on one line or two, is one; a line past the end
+        # is kept as written: show says what's there when it is opened.)
+        assert rift("show", "--root", r, "--path", "app.ts", "--lines", "99", code=1)["code"] == "bad_args"
+
+    ok("places: compiler and stack-trace forms, names with spaces or colons, addresses and Windows paths left out", check_places_text)
 
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
