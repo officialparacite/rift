@@ -11,10 +11,23 @@ folder, a repository with no commit, a detached head, a linked worktree,
 commands run on the same repository; a mutating command runs on two fresh
 identical copies, one per binary, and the copies' files, index and status are
 compared after. Zero differences are allowed, except the fields a newer
-protocol adds, each listed in ALLOWED and reported when it was used.
+protocol adds, each listed in ALLOWED and reported when it was used (and only
+when the old answer hasn't them).
+
+Line picks inside a change (stage, unstage and discard with --lines, every
+set of a change's lines on small files) are compared the same way, and each
+result is also worked out here from git's own diff and the design: inside a
+change the k-th removed line pairs with the k-th added one, as side by side
+shows them, and the pairs are walked in order. The new rift must give what the
+design says, every time. The old one walked a change in diff order (every
+removed line before every added one), so its files or index may differ from
+the new one's only when the picks split a change (some of its lines, not
+all); each such case is listed (SPLIT) with what each gave.
 """
 import argparse
+import concurrent.futures
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -45,6 +58,7 @@ ALLOWED = {
     "grep.no_commit": "grep --source show with a bad --rev answers no_commit instead of git's usage line (contract 2, applied to grep)",
     "undo.redo": "rift undo answers redo (contract 4)",
     "help": "the --help text and a bad --source's help name the new source and flag (contracts 3 and 6)",
+    "split": "line picks that split a change put lines where the design pairs them, not in diff order (each checked against the design: SPLIT above)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
 differences = []
@@ -66,8 +80,8 @@ def write(path, data, mode=None):
         os.chmod(path, mode)
 
 
-def run(bin_path, args):
-    r = subprocess.run([bin_path, *args], env=ENV, capture_output=True)
+def run(bin_path, args, env=ENV):
+    r = subprocess.run([bin_path, *args], env=env, capture_output=True)
     return r.returncode, r.stdout
 
 
@@ -234,7 +248,9 @@ def normalize(out, bin_root=None):
 
 def strip_allowed(old_out, new_out, note):
     """The new answer with the allowed newer fields taken out (or mapped back),
-    as bytes again. Returns (old, new) ready to compare."""
+    as bytes again, only where the old answer hasn't them: an old rift that
+    has them already must answer exactly the same. Returns (old, new) ready
+    to compare."""
     try:
         o = json.loads(old_out)
         n = json.loads(new_out)
@@ -242,9 +258,9 @@ def strip_allowed(old_out, new_out, note):
         return old_out, new_out
     changed = False
 
-    def fix_error(e):
+    def fix_error(e, was):
         nonlocal changed
-        if isinstance(e, dict) and e.get("code") == "no_commit":
+        if isinstance(e, dict) and e.get("code") == "no_commit" and not (isinstance(was, dict) and was.get("code") == "no_commit"):
             m = re.search(r"--rev (\S+)", note)
             rev = m.group(1) if m else "HEAD"
             e["code"] = "no_such_file"
@@ -257,22 +273,25 @@ def strip_allowed(old_out, new_out, note):
         allowed_used["grep.no_commit"] += 1
         return old_out, old_out
     if isinstance(n, dict):
-        for root in n.get("roots", []) or []:
+        was = o if isinstance(o, dict) else {}
+        old_roots = was.get("roots") if isinstance(was.get("roots"), list) else []
+        for i, root in enumerate(n.get("roots", []) or []):
             if isinstance(root, dict):
-                c = root.get("commit")
-                if isinstance(c, dict) and "parent" in c:
+                then = old_roots[i] if i < len(old_roots) and isinstance(old_roots[i], dict) else {}
+                c, then_c = root.get("commit"), then.get("commit")
+                if isinstance(c, dict) and "parent" in c and not (isinstance(then_c, dict) and "parent" in then_c):
                     del c["parent"]
                     allowed_used["commit.parent"] += 1
                     changed = True
-                fix_error(root.get("error"))
+                fix_error(root.get("error"), then.get("error"))
         if n.get("kind") == "error":
-            fix_error(n)
-        if n.get("kind") == "undone" and "redo" in n:
+            fix_error(n, was)
+        if n.get("kind") == "undone" and "redo" in n and "redo" not in was:
             del n["redo"]
             allowed_used["undo.redo"] += 1
             changed = True
-        if n.get("kind") == "error" and str(n.get("message", "")).startswith("no such source:") and n.get("help") != o.get("help"):
-            n["help"] = o.get("help")
+        if n.get("kind") == "error" and str(n.get("message", "")).startswith("no such source:") and n.get("help") != was.get("help"):
+            n["help"] = was.get("help")
             allowed_used["help"] += 1
             changed = True
     if not changed:
@@ -381,6 +400,407 @@ def mutating(old, new, src_repo, what, steps, tmp):
         for k in sorted(set(states["old"]) | set(states["new"])):
             if states["old"].get(k) != states["new"].get(k):
                 print(f"      {k}: old={states['old'].get(k)!r} new={states['new'].get(k)!r}"[:400])
+
+
+# ---------------------------------------------------------------- line picks inside a change
+
+# The diff options rift reads with (review.rs DIFF): no context, so each hunk
+# is one change.
+U0 = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def u0_hunks(diff):
+    """One file's -U0 diff, as git wrote it: its hunks, each with its starts,
+    its counts and its lines, every line {kind, old, new, text, last} (last:
+    git's "\\ No newline at end of file" follows it)."""
+    hunks = []
+    lines = diff.split(b"\n")
+    i = 0
+    while i < len(lines):
+        m = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+        i += 1
+        if not m:
+            continue
+        ro = int(m[2]) if m[2] is not None else 1
+        rn = int(m[4]) if m[4] is not None else 1
+        # A range of no lines starts after the line it names.
+        o, n = int(m[1]) + (ro == 0), int(m[3]) + (rn == 0)
+        h = {"old_start": o, "old_lines": ro, "new_start": n, "new_lines": rn, "lines": []}
+        while (ro or rn) and i < len(lines):
+            line, kind = lines[i], lines[i][:1]
+            i += 1
+            if kind == b"\\" and h["lines"]:
+                h["lines"][-1]["last"] = True
+            elif kind == b"-":
+                h["lines"].append({"kind": "-", "old": o, "new": None, "text": line[1:], "last": False})
+                o, ro = o + 1, ro - 1
+            elif kind == b"+":
+                h["lines"].append({"kind": "+", "old": None, "new": n, "text": line[1:], "last": False})
+                n, rn = n + 1, rn - 1
+            elif kind == b" ":
+                h["lines"].append({"kind": " ", "old": o, "new": n, "text": line[1:], "last": False})
+                o, n, ro, rn = o + 1, n + 1, ro - 1, rn - 1
+            else:
+                break
+        if i < len(lines) and lines[i][:1] == b"\\" and h["lines"]:
+            h["lines"][-1]["last"] = True
+            i += 1
+        hunks.append(h)
+    return hunks
+
+
+def side_by_side(lines):
+    """A hunk's lines as Rift's side by side pairs them (rift.js sideBySide()):
+    each run of removed lines beside the added lines right after it, the k-th
+    with the k-th, a longer run's last lines beside nothing (None), and an
+    unchanged line beside itself. git's no-newline note is a mark on its line
+    here, not a line between the runs."""
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i]["kind"] == " ":
+            out.append((lines[i], lines[i]))
+            i += 1
+            continue
+        removed, added = [], []
+        while i < len(lines) and lines[i]["kind"] == "-":
+            removed.append(lines[i])
+            i += 1
+        while i < len(lines) and lines[i]["kind"] == "+":
+            added.append(lines[i])
+            i += 1
+        for k in range(max(len(removed), len(added))):
+            out.append((removed[k] if k < len(removed) else None, added[k] if k < len(added) else None))
+    return out
+
+
+def changes_of(hunks):
+    """Every change in HUNKS, as (its hunk, its lines): a run of removed lines
+    and the added ones right after them."""
+    out = []
+    for h in hunks:
+        lines, i = h["lines"], 0
+        while i < len(lines):
+            if lines[i]["kind"] == " ":
+                i += 1
+                continue
+            start = i
+            while i < len(lines) and lines[i]["kind"] == "-":
+                i += 1
+            while i < len(lines) and lines[i]["kind"] == "+":
+                i += 1
+            out.append((h, lines[start:i]))
+    return out
+
+
+def design(base, hunks, chosen, forward):
+    """What the design leaves when the lines whose ids are in CHOSEN are
+    picked: forward, BASE is the old side and the picked changes are made
+    (staging); else BASE is the new side and they're taken back out
+    (unstaging, throwing away). Pair by pair, BASE's own line comes first,
+    kept unless it's picked, then the other side's line, put in if it's
+    picked. Every line keeps its bytes; the last one ends with a newline only
+    when the line it is had one."""
+    ends = base.endswith(b"\n")
+    have = (base[:-1] if ends else base).split(b"\n") if base else []
+    start, count = ("old_start", "old_lines") if forward else ("new_start", "new_lines")
+    out, at = [], 1
+    for h in hunks:
+        while at < h[start] and at <= len(have):
+            out.append((have[at - 1], at < len(have) or ends))
+            at += 1
+        for r, a in side_by_side(h["lines"]):
+            if r is a:
+                out.append((r["text"], not r["last"]))
+                continue
+            mine, theirs = (r, a) if forward else (a, r)
+            if mine is not None and id(mine) not in chosen:
+                out.append((mine["text"], not mine["last"]))
+            if theirs is not None and id(theirs) in chosen:
+                out.append((theirs["text"], not theirs["last"]))
+        at = h[start] + h[count]
+    while at <= len(have):
+        out.append((have[at - 1], at < len(have) or ends))
+        at += 1
+    return b"".join(text + (b"\n" if i + 1 < len(out) or nl else b"") for i, (text, nl) in enumerate(out))
+
+
+def spans_have(hunks, n, side):
+    """Whether HUNKS remove (side "old") or add (side "new") line N."""
+    return any(h[f"{side}_lines"] > 0 and h[f"{side}_start"] <= n < h[f"{side}_start"] + h[f"{side}_lines"] for h in hunks)
+
+
+def old_to_new(hunks, n):
+    by = sum(h["new_lines"] - h["old_lines"] for h in hunks if n >= h["old_start"] + h["old_lines"])
+    return max(1, n + by)
+
+
+def new_to_old(hunks, n):
+    by = sum(h["new_lines"] - h["old_lines"] for h in hunks if n >= h["new_start"] + h["new_lines"])
+    return max(1, n - by)
+
+
+def picked_lines(cmd, source, picks, a, b):
+    """The diff CMD works on (B, the index against the file, for stage and
+    discard; A, the last commit against the index, for unstage) and the ids
+    of its lines PICKS name, numbered as protocol.md says --lines numbers them
+    for SOURCE. A line already the way it's asked for is left out."""
+    olds, news = set(), set()
+    if cmd == "unstage":
+        for sign, n in picks:
+            if sign == "-":
+                olds.add(n)
+            elif source == "staged":
+                news.add(n)
+            elif not spans_have(b, n, "new"):
+                news.add(new_to_old(b, n))
+        target = a
+    else:
+        for sign, n in picks:
+            if sign == "+":
+                news.add(n)
+            elif source == "todo":
+                olds.add(n)
+            elif not spans_have(a, n, "old"):
+                olds.add(old_to_new(a, n))
+        target = b
+    ids = {id(l) for h in target for l in h["lines"]
+           if (l["kind"] == "-" and l["old"] in olds) or (l["kind"] == "+" and l["new"] in news)}
+    return target, ids
+
+
+def nums(spec):
+    """A file's bytes from "1-39 400 41": each word a line, A-B the lines A to
+    B, each one's text its number."""
+    out = []
+    for w in spec.split():
+        a, _, b = w.partition("-")
+        out += [str(i) for i in range(int(a), int(b) + 1)] if b else [w]
+    return "".join(f"{x}\n" for x in out).encode()
+
+
+# Each: a name, f.txt at the last commit, in the index (None: as committed;
+# then a copy with all of it staged is made too, for unstaging), and on disk.
+PICK_REPOS = [
+    # The bug as found: 40-42 became 400, 410, 420 (40|400, 41|410, 42|420).
+    ("pairs", nums("1-45"), None, nums("1-39 400 410 420 43-45")),
+    # Three removed, two added: 12 beside nothing.
+    ("three-two", nums("1-20"), None, nums("1-9 100 110 13-20")),
+    # Two removed, three added: 120 beside nothing.
+    ("two-three", nums("1-20"), None, nums("1-9 100 110 120 12-20")),
+    # Two changes: picks that take one whole and none of the other split nothing.
+    ("two-changes", nums("1-20"), None, nums("1-3 40 5-9 100 110 12-20")),
+    # The last line had no newline (git's note sits between the runs).
+    ("open-end", b"1\n2\n3\n4", None, b"1\n2\n30\n40\n50\n"),
+    # The new last line has none.
+    ("open-end-new", b"1\n2\n3\n4\n", None, b"1\n2\n30\n40"),
+    ("crlf", b"a\r\nb\r\nc\r\nd\r\n", None, b"a\r\nB\r\nC\r\nd\r\n"),
+    # 10's change staged, 11 and 12's not: the diffs stage and unstage work on
+    # aren't the one the panel shows.
+    ("partly-staged", nums("1-20"), nums("1-9 100 11-20"), nums("1-9 100 110 120 13-20")),
+]
+
+
+def pick_repo(tmp, name, head, index, now):
+    r = os.path.join(tmp, "picks", name)
+    os.makedirs(r)
+    git(r, "init", "-q", "-b", "main", ".")
+    write(f"{r}/f.txt", head)
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "first")
+    if index is not None:
+        write(f"{r}/f.txt", index)
+        git(r, "add", "f.txt")
+    write(f"{r}/f.txt", now)
+    return os.path.realpath(r)
+
+
+def real_git():
+    """The git the picks read their copies with, many at once: on macOS the
+    one behind Apple's /usr/bin/git stub, which looks its folder up on every
+    call (slow, and far slower many at a time), as rift itself does."""
+    if sys.platform == "darwin":
+        r = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True)
+        if r.returncode == 0 and os.path.exists(r.stdout.strip()):
+            return r.stdout.strip()
+    return shutil.which("git") or "git"
+
+
+PICK_GIT = real_git()
+
+
+def pick_state(r):
+    """f.txt on disk (its bytes and mode) and its index entry (mode, blob id)."""
+    with open(f"{r}/f.txt", "rb") as fh:
+        data = fh.read()
+    entry = subprocess.run([PICK_GIT, "ls-files", "-s", "-z", "--", "f.txt"], cwd=r, env=ENV, capture_output=True).stdout
+    return (data, oct(os.lstat(f"{r}/f.txt").st_mode & 0o777), entry)
+
+
+def blob_id(data):
+    """The id git gives a blob of these bytes."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def index_bytes(r):
+    return subprocess.run([PICK_GIT, "cat-file", "blob", ":f.txt"], cwd=r, env=ENV, capture_output=True).stdout
+
+
+def region(a, b):
+    """Where texts A and B differ, with a line around it, as words (a line
+    that ends with no newline says so)."""
+    la, lb = a.split(b"\n"), b.split(b"\n")
+    p = 0
+    while p < min(len(la), len(lb)) and la[p] == lb[p]:
+        p += 1
+    s = 0
+    while s < min(len(la), len(lb)) - p and la[-1 - s] == lb[-1 - s]:
+        s += 1
+
+    def words(ls):
+        hi = min(len(ls), len(ls) - s + 1)
+        part = [l.decode("utf-8", "replace").replace("\r", "\\r") for l in ls[max(0, p - 1):hi]]
+        if hi == len(ls):
+            # The last piece is what follows the last newline: nothing, or a
+            # line with no newline.
+            tail = part.pop() if part else ""
+            if tail:
+                part.append(tail + " (no newline)")
+        return " ".join(part)
+
+    return words(la), words(lb)
+
+
+def spec_of(picks):
+    return ",".join(f"{sign}{n}" for sign, n in picks)
+
+
+def pick_cases(tmp):
+    """Every case: a repository, the command, the source, the picks (every
+    set of the changed lines the source shows), what the design leaves, and
+    which changes the picks split."""
+    cases = []
+    for name, head, index, now in PICK_REPOS:
+        plain = pick_repo(tmp, name, head, index, now)
+        cmds = [("discard", "diff", plain), ("stage", "diff", plain)]
+        if index is None:
+            cmds.append(("unstage", "diff", pick_repo(tmp, f"{name}-added", head, now, now)))
+        else:
+            cmds += [("unstage", "diff", plain), ("unstage", "staged", plain), ("discard", "todo", plain), ("stage", "todo", plain)]
+        for cmd, source, r in cmds:
+            a = u0_hunks(git(r, "diff", "--cached", "-M", "HEAD", *U0, "--", "f.txt", binary=True))
+            b = u0_hunks(git(r, "diff", *U0, "--", "f.txt", binary=True))
+            c = u0_hunks(git(r, "diff", "-M", "HEAD", *U0, "--", "f.txt", binary=True))
+            view = {"diff": c, "todo": b, "staged": a}[source]
+            state = pick_state(r)
+            disk, index_now = state[0], index_bytes(r)
+            changed = [l for h in view for l in h["lines"] if l["kind"] in "+-"]
+            for k in range(1, len(changed) + 1):
+                for subset in itertools.combinations(changed, k):
+                    picks = [(l["kind"], l["old"] if l["kind"] == "-" else l["new"]) for l in subset]
+                    target, ids = picked_lines(cmd, source, picks, a, b)
+                    if cmd == "discard":
+                        expect = (design(disk, target, ids, False), index_now)
+                    else:
+                        expect = (disk, design(index_now, target, ids, cmd == "stage"))
+                    split = [(h, ch) for h, ch in changes_of(target) if 0 < sum(id(l) in ids for l in ch) < len(ch)]
+                    why = "; ".join(f"{sum(id(l) in ids for l in ch)} of the {len(ch)} lines of the change at "
+                                    f"-{h['old_start']},{h['old_lines']} +{h['new_start']},{h['new_lines']}" for h, ch in split)
+                    args = ["stage" if cmd == "unstage" else cmd, "--root", "<REPO>", "--path", "f.txt", "--lines", spec_of(picks)]
+                    if cmd == "unstage":
+                        args.append("--unstage")
+                    if source != "diff":
+                        args += ["--source", source]
+                    cases.append({"name": os.path.basename(r), "cmd": cmd, "source": source, "repo": r, "args": args,
+                                  "state": state, "expect": expect, "why": why})
+    return cases
+
+
+def run_pick(old, new, case, tmp, k, env):
+    """CASE on fresh copies, one per binary: what it answered and left, then
+    what its undo answered and left. The index's bytes come along when the
+    two differ, or the new one isn't the design's."""
+    out = {}
+    for name, b in (("old", old), ("new", new)):
+        copy = os.path.join(tmp, "pick-copies", f"{k}-{name}")
+        shutil.copytree(case["repo"], copy, symlinks=True)
+        copy = os.path.realpath(copy)
+        rc, answer = run(b, [copy if a == "<REPO>" else a for a in case["args"]], env)
+        out[name] = {"copy": copy, "rc": rc, "answer": answer, "after": pick_state(copy)}
+    o, n = out["old"], out["new"]
+    n["design"] = n["after"][0] == case["expect"][0] and n["after"][2] == entry_for(case["state"][2], case["expect"][1])
+    for side in out.values():
+        if o["after"] != n["after"] or not n["design"]:
+            side["index"] = index_bytes(side["copy"])
+        try:
+            undo = json.loads(side["answer"]).get("undo")
+        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            undo = None
+        side["urc"], side["uanswer"], side["back"] = None, None, side["after"]
+        if isinstance(undo, str):
+            side["urc"], side["uanswer"] = run(old if side is o else new, ["undo", "--root", side["copy"], "--undo", undo], env)
+            side["back"] = pick_state(side["copy"])
+        shutil.rmtree(side["copy"], ignore_errors=True)
+    return out
+
+
+def entry_for(entry, data):
+    """ENTRY (git ls-files -s -z) with its blob the one these bytes make."""
+    head, tab, rest = entry.partition(b"\t")
+    mode, _, stage = head.split(b" ")
+    return mode + b" " + blob_id(data).encode() + b" " + stage + tab + rest
+
+
+def picks_section(old, new, tmp):
+    """Every case of pick_cases() on both binaries: the answers and the undos
+    byte for byte, and each undo putting everything back; the new rift's file
+    and index exactly the design's; and the two binaries' files and index the
+    same, unless the picks split a change (listed as SPLIT, with what each
+    left)."""
+    global compared
+    cases = pick_cases(tmp)
+    env = {**ENV, "TMPDIR": os.path.join(tmp, "rift-tmp")}
+    os.makedirs(env["TMPDIR"])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        results = list(pool.map(lambda kc: run_pick(old, new, kc[1], tmp, kc[0], env), enumerate(cases)))
+    tally = {}
+    for case, res in zip(cases, results):
+        o, n = res["old"], res["new"]
+        what = f"picks {case['name']}: rift {' '.join(case['args'])}"
+        row = tally.setdefault((case["name"], case["cmd"], case["source"]), [0, 0, 0])
+        row[0] += 1
+        same(what, o["answer"], n["answer"], o["rc"], n["rc"], (o["copy"], n["copy"]))
+        if o["uanswer"] is not None or n["uanswer"] is not None:
+            same(f"{what}, then its undo", o["uanswer"] or b"", n["uanswer"] or b"", o["urc"], n["urc"], (o["copy"], n["copy"]))
+        for side, got in (("old", o), ("new", n)):
+            compared += 1
+            if got["back"] != case["state"]:
+                differences.append((f"{what}: the {side} rift's undo didn't put it all back", 0, 0, b"", b""))
+                print(f"DIFF  {what}: the {side} rift's undo didn't put it all back")
+        # What the file or the index holds after, as words.
+        which = "the file" if case["cmd"] == "discard" else "the index"
+        held = lambda side: side["after"][0] if case["cmd"] == "discard" else side.get("index", b"")
+        compared += 1
+        if not n["design"]:
+            differences.append((f"{what}: the new rift isn't what the design says", 0, 0, b"", b""))
+            want = case["expect"][0] if case["cmd"] == "discard" else case["expect"][1]
+            print(f"DIFF  {what}: the new rift isn't what the design says ({which})")
+            print("      design: {}\n      new:    {}".format(*region(want, held(n))))
+        compared += 1
+        if o["after"] == n["after"]:
+            row[1] += 1
+        elif case["why"]:
+            row[2] += 1
+            allowed_used["split"] += 1
+            was, now = region(held(o), held(n))
+            print(f"SPLIT {case['name']}: {' '.join(case['args'][:1] + case['args'][5:])} picks {case['why']}: "
+                  f"{which} {was} (old) | {now} (new, the design's)")
+        else:
+            differences.append((f"{what}: the files or the index differ, and the picks split no change", 0, 0, b"", b""))
+            print(f"DIFF  {what}: the files or the index differ, and the picks split no change")
+    print(f"\nline picks inside a change: {len(cases)} cases, the new rift's file and index the design's in each; "
+          "by repository and command, how many the old rift left the same, and how many otherwise because the picks split a change")
+    for (name, cmd, source), (cases_n, alike, split) in tally.items():
+        print(f"  {name:<20} {cmd:<8} --source {source:<7} {cases_n:4} cases, {alike:4} the same, {split:4} split a change")
 
 
 # ---------------------------------------------------------------- the runs
@@ -603,6 +1023,9 @@ def main():
         ]
         for what, r, steps in M:
             mutating(old, new, r, what, steps, tmp)
+
+        # Line picks inside a change, every set of a change's lines.
+        picks_section(old, new, tmp)
     finally:
         if a.keep:
             print(f"kept {tmp}")
