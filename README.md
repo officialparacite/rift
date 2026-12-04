@@ -23,8 +23,8 @@ rift diff --root DIR --path FILE         one file's diff, coloured
 rift stage --root DIR --path FILE        reviewed: stage it (--lines +N,-N for some lines,
                                          --unstage to take the review back)
 rift discard --root DIR --path FILE      throw away what isn't reviewed (--lines too)
-rift undo --root DIR --undo FILE         put back what a stage or a discard did
-rift grep --root DIR --find TEXT         the lines the changes add that have TEXT
+rift undo --root DIR --undo FILE         put back what a stage or a discard did (answers with a redo)
+rift grep --root DIR --find TEXT         the lines the changes add that have TEXT (--all: every line shown)
 rift show --root DIR --path FILE         a file as it is now (--lines A-B: around those)
 rift places --root DIR --text FILE       the file:line places some text names
 rift version
@@ -34,6 +34,7 @@ rift version
 |---|---|
 | `--source diff` | everything not committed yet, staged or not (the default) |
 | `--source todo` | what's left to review: what isn't staged |
+| `--source staged` | what's reviewed: the last commit against the index |
 | `--source show --rev REV` | one commit's own change |
 | `--context N` | lines of unchanged code around each change (3) |
 | `--no-syntax` | skip the colours |
@@ -79,14 +80,18 @@ What you've reviewed is what's staged in git's index. `rift stage` stages a
 file, or some of its lines (`--lines +12,-10:11`: added line 12, removed lines
 10 and 11), and `--unstage` takes the review back; lazygit, `git add -p` or
 anything else that stages counts too, so nothing of Rift's own is kept.
-`--source todo` shows what's left to review (`git diff`); `--source diff`
-shows everything not committed (`git diff HEAD`), and there every changed line
-says whether it's `reviewed`, every file how many of its `changed` lines are.
+`--source todo` shows what's left to review (`git diff`), `--source staged`
+what's reviewed (`git diff --cached`; `m` there takes a review back);
+`--source diff` shows everything not committed (`git diff HEAD`), and there
+every changed line says whether it's `reviewed`, every file how many of its
+`changed` lines are.
 
 `rift discard` throws away what isn't reviewed yet: a file's unstaged changes
 (a file nobody added goes), or some of its lines. Staged lines are never
 touched. Both answer with an `undo` file; `rift undo` puts back exactly what
-was there, once, and refuses when the file or its index entry changed since.
+was there, once, and refuses when the file or its index entry changed since;
+it answers with a `redo`, the same kind of file, so the undo itself can be
+undone.
 
 ## Searching what the changes add
 
@@ -119,16 +124,29 @@ run backwards, it is the undo.
 ## When it can't
 
 Every refusal carries a short code (`no_folder`, `not_a_repo`, `no_such_file`,
-`bad_args`, `git_failed`, `no_git`, `conflict`, `changed`), a sentence, and
-often a line of help. In a
+`no_commit`, `bad_args`, `git_failed`, `no_git`, `conflict`, `changed`), a
+sentence, and often a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs; anywhere else it
 comes back as JSON, so the panel can show it without reading prose.
+
+## Speed
+
+Every git command an answer needs that doesn't depend on another's runs at
+the same time (one `rev-parse` and one `status` say where the repository is
+and what changed, and the diffs start alongside them), nothing is asked of
+git twice in one run, and a file is coloured while git answers, only as far
+as the diff reaches. On macOS the git behind Apple's `/usr/bin/git` stub is
+run directly, since the stub costs about 15 ms a call. `RIFT_TIME=1` writes
+each step's time to stderr. On a small repository a scan or a diff takes
+about 30 ms.
 
 ## Tests
 
 ```
 cargo test             the parsing, the words, the colours, the messages, and patches made and applied in a temp folder
 python3 tests/e2e.py   the real binary on real repositories in a temp folder
+python3 tests/bench.py --bin old=PATH --bin new=PATH    how long each read command takes, per repository
+python3 tests/compare.py --old PATH --new PATH          two builds over the same repositories, every answer byte for byte
 ```
 
 The end-to-end tests make repositories with git, change files, run `rift` and

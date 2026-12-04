@@ -28,7 +28,13 @@ without being told.
       "code": "    let x = 1;\n    let y = 2;\n    done(x, y)",
       "reviewed": false,
       "replace_with": null,
-      "note": null }
+      "note": null,
+      "detail": [
+        { "kind": "removed", "old": 10, "new": null, "text": "    let x = 0;", "reviewed": true },
+        { "kind": "added",   "old": null, "new": 10, "text": "    let x = 1;", "reviewed": true },
+        { "kind": "same",    "old": 11, "new": 11, "text": "    let y = 2;", "reviewed": null },
+        { "kind": "same",    "old": 12, "new": 12, "text": "    done(x, y)", "reviewed": null }
+      ] }
   ] }
 ```
 
@@ -40,20 +46,55 @@ without being told.
 | `reviewed` | whether you've reviewed those lines' change (it's staged in git): `true` when every changed line in them is; Rift writes it, and reading a message back ignores it |
 | `replace_with` | the code to put there instead, or `null` to ask nothing |
 | `note` | a line about those lines, or `null` |
+| `detail` | each line one by one, as the diff showed them (below), or left out |
 
-Answering means filling in `replace_with` (and `note`, if there's something to
-say). Then the message is a change:
+`detail`, when a place carries it, lists every line of the place in the
+diff's order, the removed ones too: `kind` is `added`, `removed` or `same`,
+`old` the line's number on the side compared from (the last commit for `diff`
+and for `show`'s parent side, the index for `todo`), `new` its number in the
+side compared to (the file; the index for `staged`), `text` the line, and
+`reviewed` as a line of `rift diff` has it. A removed line has `new: null`,
+an added one `old: null`. The lines that aren't removed are exactly the
+place's `lines`, in order, by their `new` numbers: `rift check` refuses a
+detail that doesn't fit, and says what doesn't.
 
-- If the file still has `code` where `lines` says, the change goes there.
-- If that code moved, Rift finds it by its text and changes it where it is now.
-- If that code changed under you, the change is **refused**, not put somewhere
+A place's **text** is what it was made from: the detail's lines that aren't
+removed, joined with newlines, when there is a detail; else `code`.
+
+Answering means saying what to put there instead, one of two ways (and
+`note`, if there's something to say):
+
+- `replace_with` filled in: that is the answer, as before.
+- `code` edited in place, in a message with a `detail`: when `code` differs
+  from the place's text, the edited code is the answer. (Without a detail
+  nothing says what the lines were, so an edited `code` is only the code.)
+
+Then the message is a change:
+
+- If the file still has the place's text where `lines` says, the change goes
+  there.
+- If that text moved, Rift finds it by its lines and changes it where it is now.
+- If it changed under you, the change is **refused**, not put somewhere
   wrong. The message has to be made again from the file as it is.
-- If that code is now in the file more than once, it is refused too, and asks
+- If it is now in the file more than once, it is refused too, and asks
   for a few more lines around it.
 
-An empty `replace_with` ("") takes those lines out. The code is written the
-way the file writes its lines: with `\r\n` in a file that has them, and with
-no newline after the file's last line when it had none.
+An empty `replace_with` ("") takes those lines out, and so does `code` edited
+down to "" in a message with a detail. The code is written the way the file
+writes its lines: with `\r\n` in a file that has them, and with no newline
+after the file's last line when it had none.
+
+The three ways, on the place above (lines 10-12, whose text is the three
+lines the detail keeps):
+
+```json
+{ "replace_with": "    let x = 1;\n    let y = 2;\n    done(y, x)" }
+{ "code": "    let x = 1;\n    let y = 2;\n    done(y, x)", "replace_with": null, "detail": [ … ] }
+{ "code": "    let x = 1;\n    let y = 2;\n    done(x, y)", "replace_with": null, "note": "swap them?" }
+```
+
+The first two make the same change; the third points at the lines with a
+note and changes nothing.
 
 Several places can be answered in one message, in one file or in many; they
 are one change, all of it or none. Two answered places that share a line are
@@ -123,8 +164,10 @@ file). A message that only points answers with no `files` and its places.
 
 `rift apply` is `git apply` underneath, so a run is all or nothing. It keeps
 the patch it applied under `$TMPDIR/rift-undo/` and names the file in `undo`:
-applied backwards (`--reverse`), that patch puts everything back exactly. They
-live in /tmp on purpose, so a restart is allowed to forget them.
+applied backwards (`--reverse`), that patch puts everything back exactly, and
+applied forwards again it redoes the change (a file's `\r\n` and a missing
+last newline survive both ways). They live in /tmp on purpose, so a restart
+is allowed to forget them.
 
 `--only PATH` leaves the other files of a patch out, and `--only PATH@2`
 leaves everything but that file's second change out (the changes of a file are
@@ -135,8 +178,8 @@ apply nothing. `--check` changes nothing and only says whether it would land.
 ## When Rift says no
 
 Every refusal carries a code (`bad_message`, `apply_failed`, `not_a_repo`,
-`no_such_file`, `bad_args`, `conflict`, `changed`), a sentence and usually a
-line of help. In a
+`no_such_file`, `no_commit`, `bad_args`, `conflict`, `changed`), a sentence
+and usually a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs, with the place in
 the message underlined; anywhere else it comes back as JSON:
 
@@ -153,18 +196,30 @@ messages that travel between you, an agent and Rift go without it.)
 
 What you've reviewed is what's staged in git's index, so lazygit, `git add
 -p` or anything else that stages counts too, and nothing of Rift's own is
-kept. Three views:
+kept. Four views:
 
 | `--source` | What it compares | Like |
 |---|---|---|
 | `diff` (the default) | everything not committed yet: the last commit against the files | `git diff HEAD` |
 | `todo` | what's left to review: the index against the files | `git diff` |
+| `staged` | what's reviewed: the last commit against the index | `git diff --cached` |
 | `show --rev REV` | one commit's own change | `git show REV` |
 
 `rift scan` gives each changed file `staged` (some of it is reviewed),
 `todo` (some isn't), and, outside a commit, `changed` and `reviewed`: the
-lines changed since the last commit and how many of those are staged.
-`rift diff --source diff` gives each changed line `reviewed`.
+lines changed since the last commit and how many of those are staged (in
+`staged`, both count the lines changed between the last commit and the
+index: all of them are reviewed). `rift diff --source diff` gives each
+changed line `reviewed`; in `staged` every changed line is `true`, in `todo`
+`false`, in a commit `null`.
+
+For `show`, the root's `commit` says `id`, `short`, `subject`, `author`,
+`when` and `parent` (its first parent's id, `null` for a repository's first
+commit), so a panel knows when it has reached the end. A `--rev` that names
+no commit is `no_commit`: `HEAD~N` further back than the repository goes
+says "no commit that far back" with how many commits it has in its help
+("it has 2 commits", counted back along first parents); any other bad rev
+says "no such commit: REV".
 
 ```sh
 rift stage   --root DIR --path FILE [--path FILE...]   # reviewed: stage them whole
@@ -176,17 +231,30 @@ rift undo    --root DIR --undo FILE                    # put back what one of th
 
 `--lines` numbers lines as the source shows them: an added line by the
 file's own number, a removed one by the last commit's (`--source todo`: by
-the index's). Lines already staged are left as they are, so staging a line
-twice changes nothing; every line of a file picked stages (or unstages, or
-throws away) the whole file. `rift discard` only ever touches what isn't
-staged: reviewed lines stay. Each answers with `undo`, a file in Rift's own
-folder; `rift undo` puts back exactly what was there, once, and refuses
-(`changed`) when the file or its index entry moved on since. A file in a
-merge conflict is refused (`conflict`): that's git's to settle.
+the index's; `--source staged`: an added line by the index's number, a
+removed one by the last commit's). Lines already staged are left as they
+are, so staging a line twice changes nothing; every line of a file picked
+stages (or unstages, or throws away) the whole file. `rift discard` only
+ever touches what isn't staged: reviewed lines stay, and from `--source
+staged` it is refused outright ("a staged change is reviewed: Rift never
+throws it away"); so is `rift stage` there without `--unstage`, since
+everything it shows is reviewed already. A file in a merge conflict is
+refused (`conflict`): that's git's to settle.
+
+Each answers with `undo`, a file in Rift's own folder; `rift undo` puts back
+exactly what was there, once, and refuses (`changed`) when the file or its
+index entry moved on since. It answers with `redo`: a snapshot, in the same
+format, of what the undo replaced, so `rift undo --undo <redo>` does the
+thing again (and answers with its own `redo`, so the two can go back and
+forth), with the same refusal when something moved on in between.
 
 `rift grep --root DIR --find TEXT` lists the lines the changes add (in what
 the source compares, new files too) that have TEXT, as places: smart case,
-so a capital letter in TEXT makes it match case.
+so a capital letter in TEXT makes it match case. With `--all` every line the
+diffs show matches, added, removed and the unchanged ones git prints around
+them (`--context` lines each side, 3 as `rift diff` shows them); each place
+then says which `side` it is on (`"+"`, `"-"` or `" "`), and a removed line's
+`lines` are its old side's numbers, the others' the file's.
 
 ## Places in plain text
 
@@ -199,9 +267,16 @@ opens what it talks about, with nothing for the agent to learn:
 | `src/app.ts:12` | line 12 |
 | `src/app.ts:12-20`, `12–20`, `12..20` | lines 12 to 20 |
 | `src/app.ts:12:5` | line 12 (the column is dropped) |
+| `src/app.ts(12,5)`, `src/app.ts(12)` | line 12, as some compilers write it |
+| `at f (src/x.js:12:5)` | line 12, out of a stack trace |
 | `src/app.ts#L12-L20` | lines 12 to 20, as a link writes it |
 
 A place is kept only when that file is in one of the `--root` folders (a
-whole path inside one is fine). The rest of its line is its note, so
+whole path inside one is fine); a name may have a colon in it
+(`odd:name.ts:12`) or spaces (`my file.ts:12`: the words before a name are
+tried as part of it, up to three). The rest of its line is its note, so
 `- src/app.ts:12 — off by one` is line 12 with the note "off by one". Times
-(`10:30`), links (`https://…`) and words before a colon aren't places.
+(`10:30`), addresses (`localhost:8080`), links (`https://…`), Windows paths
+(`C:\x\y.ts:12`) and words before a colon aren't places. The same place
+named twice is one; a line past the file's end is kept as written, and
+`rift show` says so when it is opened.
