@@ -1488,6 +1488,17 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         assert_eq!(revert(&new, &h, &at(&h, "-10,-11")), file_of("1-9 100 10 110 11 120 12-20"));
         assert_eq!(forward(&old, &h, &all(&h)), new);
         assert_eq!(revert(&new, &h, &all(&h)), old);
+        // Several lines beside nothing keep their own order after the pair.
+        let h = hunk_of("@@ -10,4 +10 @@\n-10\n-11\n-12\n-13\n+100\n");
+        let new = file_of("1-9 100 14-20");
+        assert_eq!(revert(&new, &h, &at(&h, "-12,-13")), file_of("1-9 100 12 13 14-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-10,-11,-13")), file_of("1-9 100 10 11 13 14-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "-11,-13")), file_of("1-10 12 14-20"));
+        let h = hunk_of("@@ -10 +10,3 @@\n-10\n+100\n+110\n+120\n");
+        let new = file_of("1-9 100 110 120 11-20");
+        assert_eq!(forward(&old, &h, &at(&h, "+11,+12")), file_of("1-10 110 120 11-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "-10,+10,+12")), file_of("1-9 100 120 11-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-10")), file_of("1-9 100 10 110 120 11-20"));
     }
 
     #[test]
@@ -1514,6 +1525,14 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         assert_eq!(forward(&old, &h, &at(&h, "-2")), file_of("1 3 4 5"));
         assert_eq!(revert(&new, &h, &at(&h, "-2")), file_of("1 2 3 X 4 5"));
         assert_eq!(revert(&new, &h, &at(&h, "+3")), file_of("1 3 4 5"));
+        // A change that only removes, unchanged lines, a change, an unchanged
+        // line, a change (3 went, 6-7 became 60, 9 became 90): each run ends
+        // at the unchanged line after it.
+        let h = hunk_of("@@ -3,7 +3,5 @@\n-3\n 4\n 5\n-6\n-7\n+60\n 8\n-9\n+90\n");
+        let (old, new) = (file_of("1-12"), file_of("1 2 4 5 60 8 90 10-12"));
+        assert_eq!(forward(&old, &h, &at(&h, "+5")), file_of("1-6 60 7-12"));
+        assert_eq!(revert(&new, &h, &at(&h, "-7")), file_of("1 2 4 5 60 7 8 90 10-12"));
+        assert_eq!(revert(&new, &h, &at(&h, "-3,-6")), file_of("1-5 60 6 8 90 10-12"));
         // Two hunks, a pick in each, as git writes them with no context.
         let h = hunk_of("@@ -3,2 +3,2 @@\n-3\n-4\n+30\n+40\n@@ -7,2 +7,2 @@\n-7\n-8\n+70\n+80\n");
         let (old, new) = (file_of("1-10"), file_of("1 2 30 40 5 6 70 80 9 10"));

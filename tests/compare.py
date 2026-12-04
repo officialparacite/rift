@@ -579,31 +579,40 @@ def nums(spec):
 
 
 # Each: a name, f.txt at the last commit, in the index (None: as committed;
-# then a copy with all of it staged is made too, for unstaging), and on disk.
+# then a copy with all of it staged is made too, for unstaging), on disk, and
+# the repository's own git config.
 PICK_REPOS = [
     # The bug as found: 40-42 became 400, 410, 420 (40|400, 41|410, 42|420).
-    ("pairs", nums("1-45"), None, nums("1-39 400 410 420 43-45")),
+    ("pairs", nums("1-45"), None, nums("1-39 400 410 420 43-45"), {}),
     # Three removed, two added: 12 beside nothing.
-    ("three-two", nums("1-20"), None, nums("1-9 100 110 13-20")),
+    ("three-two", nums("1-20"), None, nums("1-9 100 110 13-20"), {}),
     # Two removed, three added: 120 beside nothing.
-    ("two-three", nums("1-20"), None, nums("1-9 100 110 120 12-20")),
+    ("two-three", nums("1-20"), None, nums("1-9 100 110 120 12-20"), {}),
+    # Several lines beside nothing, each way.
+    ("four-one", nums("1-20"), None, nums("1-9 100 14-20"), {}),
+    ("one-three", nums("1-20"), None, nums("1-9 100 110 120 11-20"), {}),
     # Two changes: picks that take one whole and none of the other split nothing.
-    ("two-changes", nums("1-20"), None, nums("1-3 40 5-9 100 110 12-20")),
+    ("two-changes", nums("1-20"), None, nums("1-3 40 5-9 100 110 12-20"), {}),
+    # Nearby changes in one hunk, unchanged lines between them, as git writes
+    # them with diff.interHunkContext set: 3 went, 6-7 became 60, 9 became 90.
+    ("one-hunk", nums("1-12"), None, nums("1 2 4 5 60 8 90 10-12"), {"diff.interHunkContext": "3"}),
     # The last line had no newline (git's note sits between the runs).
-    ("open-end", b"1\n2\n3\n4", None, b"1\n2\n30\n40\n50\n"),
+    ("open-end", b"1\n2\n3\n4", None, b"1\n2\n30\n40\n50\n", {}),
     # The new last line has none.
-    ("open-end-new", b"1\n2\n3\n4\n", None, b"1\n2\n30\n40"),
-    ("crlf", b"a\r\nb\r\nc\r\nd\r\n", None, b"a\r\nB\r\nC\r\nd\r\n"),
+    ("open-end-new", b"1\n2\n3\n4\n", None, b"1\n2\n30\n40", {}),
+    ("crlf", b"a\r\nb\r\nc\r\nd\r\n", None, b"a\r\nB\r\nC\r\nd\r\n", {}),
     # 10's change staged, 11 and 12's not: the diffs stage and unstage work on
     # aren't the one the panel shows.
-    ("partly-staged", nums("1-20"), nums("1-9 100 11-20"), nums("1-9 100 110 120 13-20")),
+    ("partly-staged", nums("1-20"), nums("1-9 100 11-20"), nums("1-9 100 110 120 13-20"), {}),
 ]
 
 
-def pick_repo(tmp, name, head, index, now):
+def pick_repo(tmp, name, head, index, now, config):
     r = os.path.join(tmp, "picks", name)
     os.makedirs(r)
     git(r, "init", "-q", "-b", "main", ".")
+    for key, value in config.items():
+        git(r, "config", key, value)
     write(f"{r}/f.txt", head)
     git(r, "add", "-A")
     git(r, "commit", "-qm", "first")
@@ -674,16 +683,27 @@ def spec_of(picks):
     return ",".join(f"{sign}{n}" for sign, n in picks)
 
 
+def change_name(lines):
+    """A change's lines as --lines writes them: "-40:42,+40:42" (the diff
+    the command works on numbers them)."""
+    out = []
+    for sign, key in (("-", "old"), ("+", "new")):
+        ns = [l[key] for l in lines if l["kind"] == sign]
+        if ns:
+            out.append(f"{sign}{ns[0]}" if len(ns) == 1 else f"{sign}{ns[0]}:{ns[-1]}")
+    return ",".join(out)
+
+
 def pick_cases(tmp):
     """Every case: a repository, the command, the source, the picks (every
     set of the changed lines the source shows), what the design leaves, and
     which changes the picks split."""
     cases = []
-    for name, head, index, now in PICK_REPOS:
-        plain = pick_repo(tmp, name, head, index, now)
+    for name, head, index, now, config in PICK_REPOS:
+        plain = pick_repo(tmp, name, head, index, now, config)
         cmds = [("discard", "diff", plain), ("stage", "diff", plain)]
         if index is None:
-            cmds.append(("unstage", "diff", pick_repo(tmp, f"{name}-added", head, now, now)))
+            cmds.append(("unstage", "diff", pick_repo(tmp, f"{name}-added", head, now, now, config)))
         else:
             cmds += [("unstage", "diff", plain), ("unstage", "staged", plain), ("discard", "todo", plain), ("stage", "todo", plain)]
         for cmd, source, r in cmds:
@@ -702,9 +722,9 @@ def pick_cases(tmp):
                         expect = (design(disk, target, ids, False), index_now)
                     else:
                         expect = (disk, design(index_now, target, ids, cmd == "stage"))
-                    split = [(h, ch) for h, ch in changes_of(target) if 0 < sum(id(l) in ids for l in ch) < len(ch)]
-                    why = "; ".join(f"{sum(id(l) in ids for l in ch)} of the {len(ch)} lines of the change at "
-                                    f"-{h['old_start']},{h['old_lines']} +{h['new_start']},{h['new_lines']}" for h, ch in split)
+                    split = [ch for _, ch in changes_of(target) if 0 < sum(id(l) in ids for l in ch) < len(ch)]
+                    why = "; ".join(f"{sum(id(l) in ids for l in ch)} of the {len(ch)} lines of the change {change_name(ch)}"
+                                    for ch in split)
                     args = ["stage" if cmd == "unstage" else cmd, "--root", "<REPO>", "--path", "f.txt", "--lines", spec_of(picks)]
                     if cmd == "unstage":
                         args.append("--unstage")

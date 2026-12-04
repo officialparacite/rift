@@ -1424,6 +1424,25 @@ try:
         pick(r, ["discard", "--lines", "-11"], nums("1-9 100 110 11 120 12-20"), head)
         git(r, "add", "f.txt")
         pick(r, ["stage", "--lines", "-11", "--unstage"], now, nums("1-9 100 110 11 120 12-20"))
+        # Several lines beside nothing keep their own order after the pair.
+        head, now = nums("1-20"), nums("1-9 100 14-20")
+        r = pick_repo("pick-four-one", head, now)
+        pick(r, ["discard", "--lines", "-12,-13"], nums("1-9 100 12 13 14-20"), head)
+        head, now = nums("1-20"), nums("1-9 100 110 120 11-20")
+        r = pick_repo("pick-one-three", head, now)
+        pick(r, ["stage", "--lines", "+11,+12"], now, nums("1-10 110 120 11-20"))
+        # With diff.interHunkContext set, git writes nearby changes as one hunk
+        # with the unchanged lines between them (3 went, 6-7 became 60, 9
+        # became 90): each change still pairs on its own.
+        head, now = nums("1-12"), nums("1 2 4 5 60 8 90 10-12")
+        r = pick_repo("pick-one-hunk", head, now)
+        git(r, "config", "diff.interHunkContext", "3")
+        assert git(r, "diff", "-U0").count("\n@@ ") == 1, git(r, "diff", "-U0")
+        pick(r, ["stage", "--lines", "+5"], now, nums("1-6 60 7-12"))
+        pick(r, ["discard", "--lines", "-7"], nums("1 2 4 5 60 7 8 90 10-12"), head)
+        pick(r, ["discard", "--lines", "-3,-6"], nums("1-5 60 6 8 90 10-12"), head)
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-7", "--unstage"], now, nums("1 2 4 5 60 7 8 90 10-12"))
 
     ok("line picks inside a change keep their places (pairs as side by side shows them) in the file and the index; undo puts each back", check_picks_in_a_change)
 
