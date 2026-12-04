@@ -1351,6 +1351,103 @@ try:
 
     ok("stage and discard keep a file's bytes: CRLF, not UTF-8, no newline at the end", check_odd_bytes)
 
+    # Inside a change, lines pair up by position as side by side shows them:
+    # the k-th removed line beside the k-th added one, and a longer run's last
+    # lines beside nothing. A pair picked whole changes in its own place, and
+    # a half picked alone goes right after the half that stays.
+    def nums(spec):
+        """A file's bytes from "1-39 400 41": each word a line, A-B the lines
+        A to B, each one's text its number."""
+        out = []
+        for w in spec.split():
+            a, _, b = w.partition("-")
+            out += [str(i) for i in range(int(a), int(b) + 1)] if b else [w]
+        return "".join(f"{x}\n" for x in out).encode()
+
+    def pick_repo(name, head, now):
+        r = review_repo(name)
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(head)
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(now)
+        return r
+
+    def on_disk(r):
+        with open(f"{r}/f.txt", "rb") as fh:
+            return fh.read()
+
+    def pick(r, args, file_after, index_after):
+        """rift ARGS on f.txt: the file's bytes and the index's after it, then
+        its undo puts both back exactly."""
+        before = (on_disk(r), cached(r, "f.txt"))
+        out = rift(args[0], "--root", r, "--path", "f.txt", *args[1:])
+        assert out["files"] == ["f.txt"] and out["undo"], out
+        got = (on_disk(r), cached(r, "f.txt"))
+        assert got == (file_after, index_after), f"rift {' '.join(args)}: file {got[0]!r}, index {got[1]!r}"
+        done = rift("undo", "--root", r, "--undo", out["undo"])
+        assert done["files"] == ["f.txt"], done
+        assert (on_disk(r), cached(r, "f.txt")) == before, f"the undo of rift {' '.join(args)}: {(on_disk(r), cached(r, 'f.txt'))!r}"
+
+    def check_picks_in_a_change():
+        # Lines 40-42 became 400, 410, 420: one change, 40|400, 41|410, 42|420.
+        head, now = nums("1-45"), nums("1-39 400 410 420 43-45")
+        r = pick_repo("pick-pairs", head, now)
+        # Line 41 back as it was, the others still changed; the index untouched.
+        pick(r, ["discard", "--lines", "-41,+41"], nums("1-39 400 41 420 43-45"), head)
+        # The index gets 410 in 41's place.
+        pick(r, ["stage", "--lines", "-41,+41"], now, nums("1-40 410 42-45"))
+        # A half alone: 410 staged goes in after 41; 41 brought back comes after 410.
+        pick(r, ["stage", "--lines", "+41"], now, nums("1-41 410 42-45"))
+        pick(r, ["discard", "--lines", "-41"], nums("1-39 400 410 41 420 43-45"), head)
+        # All of it staged: unstaging -41,+41 puts 41 back in its place in the index.
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-41,+41", "--unstage"], now, nums("1-39 400 41 420 43-45"))
+        pick(r, ["stage", "--lines", "-41", "--unstage"], now, nums("1-39 400 410 41 420 43-45"))
+        # Three removed lines, two added: 10|100, 11|110, and 12 beside nothing.
+        head, now = nums("1-20"), nums("1-9 100 110 13-20")
+        r = pick_repo("pick-three-two", head, now)
+        # 12 brought back alone comes back below the added lines, where it was.
+        pick(r, ["discard", "--lines", "-12"], nums("1-9 100 110 12 13-20"), head)
+        pick(r, ["stage", "--lines", "-12"], now, nums("1-11 13-20"))
+        # 110 staged alone goes in after 11, the line beside it; 12 stays below.
+        pick(r, ["stage", "--lines", "+11"], now, nums("1-11 110 12-20"))
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-12", "--unstage"], now, nums("1-9 100 110 12 13-20"))
+        pick(r, ["stage", "--lines", "-10", "--unstage"], now, nums("1-9 100 10 110 13-20"))
+        # Two removed, three added: 120 beside nothing goes in after the pairs.
+        head, now = nums("1-20"), nums("1-9 100 110 120 12-20")
+        r = pick_repo("pick-two-three", head, now)
+        pick(r, ["stage", "--lines", "+12"], now, nums("1-11 120 12-20"))
+        pick(r, ["stage", "--lines", "+10,+12"], now, nums("1-9 10 100 11 120 12-20"))
+        pick(r, ["discard", "--lines", "-11"], nums("1-9 100 110 11 120 12-20"), head)
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-11", "--unstage"], now, nums("1-9 100 110 11 120 12-20"))
+
+    ok("line picks inside a change keep their places (pairs as side by side shows them) in the file and the index; undo puts each back", check_picks_in_a_change)
+
+    def check_picks_at_the_ends():
+        # The last line had no newline: 3 and 4 became 30, 40 and 50, and
+        # git's note on 4 doesn't keep 4 from pairing with 40.
+        head, now = b"1\n2\n3\n4", b"1\n2\n30\n40\n50\n"
+        r = pick_repo("pick-open-end", head, now)
+        pick(r, ["discard", "--lines", "-4,+4"], b"1\n2\n30\n4\n50\n", head)
+        # Last again, 4 has no newline, as it had.
+        pick(r, ["discard", "--lines", "-4,+4:5"], b"1\n2\n30\n4", head)
+        pick(r, ["stage", "--lines", "+3"], now, b"1\n2\n3\n30\n4")
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-4,+4", "--unstage"], now, b"1\n2\n30\n4\n50\n")
+        # CRLF lines keep their \r\n.
+        head, now = b"a\r\nb\r\nc\r\nd\r\n", b"a\r\nB\r\nC\r\nd\r\n"
+        r = pick_repo("pick-crlf", head, now)
+        pick(r, ["discard", "--lines", "-3"], b"a\r\nB\r\nC\r\nc\r\nd\r\n", head)
+        pick(r, ["stage", "--lines", "+2"], now, b"a\r\nb\r\nB\r\nc\r\nd\r\n")
+        git(r, "add", "f.txt")
+        pick(r, ["stage", "--lines", "-2", "--unstage"], now, b"a\r\nB\r\nb\r\nC\r\nd\r\n")
+
+    ok("line picks inside a change at a file's end with no newline, and in a CRLF file, keep their places and endings", check_picks_at_the_ends)
+
     def check_grep():
         r = review_repo("grep")
         write(f"{r}/app.ts", "const a = 1; // TODO old, already committed\n")
@@ -1478,7 +1575,8 @@ try:
         out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-9", "--unstage", "--source", "staged")
         assert cached(r, "a.txt") == b"1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
         out = rift("stage", "--root", r, "--path", "a.txt", "--lines", "-2", "--unstage", "--source", "staged")
-        assert cached(r, "a.txt") == b"1\n2\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
+        # 2 comes back right after TWO, the line beside it, which stays staged.
+        assert cached(r, "a.txt") == b"1\nTWO\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", cached(r, "a.txt")
         rift("undo", "--root", r, "--undo", out["undo"])
         # From diff, +9 would have been the file's line 9 ("nine" is the file's line 9 too here): the same.
         # Every staged line picked: the whole file, back to the last commit.

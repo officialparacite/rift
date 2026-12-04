@@ -438,8 +438,56 @@ fn join(lines: Vec<(Vec<u8>, bool)>) -> Vec<u8> {
     out
 }
 
+/// The order a hunk's LINES are walked in when only some of them are picked.
+///
+/// Inside a change (a run of removed lines and the added lines right after
+/// it) the k-th removed line and the k-th added one are a pair, as Rift's
+/// side by side shows them, and the two halves of a pair are walked one
+/// after the other: the removed one first when OLD_FIRST (forward, which
+/// keeps what the old side has unless it's picked), else the added one
+/// first (revert, which keeps what the new side has). Where one run is
+/// longer, its lines past the last pair have nothing beside them and come
+/// after the pairs. An unchanged line ends a change, and so does a removed
+/// line after added ones. git's "\ No newline at end of file" is a mark on
+/// its line (`last`), not a line between them, so it ends nothing.
+///
+/// So a pair picked whole changes in its own place, a half picked alone
+/// goes right after the half that stays, and a change picked whole (or not
+/// at all) comes out exactly as the diff's own order puts it.
+fn paired(lines: &[RawLine], old_first: bool) -> Vec<usize> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != b'-' && lines[i].kind != b'+' {
+            out.push(i);
+            i += 1;
+            continue;
+        }
+        let del = i;
+        while i < lines.len() && lines[i].kind == b'-' {
+            i += 1;
+        }
+        let add = i;
+        while i < lines.len() && lines[i].kind == b'+' {
+            i += 1;
+        }
+        let pairs = (add - del).min(i - add);
+        for k in 0..pairs {
+            let (old, new) = (del + k, add + k);
+            out.extend(if old_first { [old, new] } else { [new, old] });
+        }
+        // The longer run's lines past the pairs, beside nothing.
+        out.extend(del + pairs..add);
+        out.extend(add + pairs..i);
+    }
+    out
+}
+
 /// The old side with the CHOSEN changes made: what staging those lines leaves
 /// in the index (OLD the index's text, HUNKS the index against the file).
+/// Inside a change a picked added line goes in at the removed line beside it
+/// (`paired`): in its place when that one is picked too, right after it when
+/// it stays.
 pub fn forward(old: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
     let (base, ends) = lines_of(old);
     let total = base.len() as u32;
@@ -451,7 +499,8 @@ pub fn forward(old: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
             out.push(line(at));
             at += 1;
         }
-        for (li, l) in h.lines.iter().enumerate() {
+        for li in paired(&h.lines, true) {
+            let l = &h.lines[li];
             let picked = chosen.contains(&(hi, li));
             match l.kind {
                 b' ' => {
@@ -479,7 +528,9 @@ pub fn forward(old: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
 /// The new side with the CHOSEN changes taken back out: what unstaging those
 /// lines leaves in the index (NEW the index, HUNKS the last commit against
 /// it), or what throwing them away leaves in the file (NEW the file, HUNKS the
-/// index against it).
+/// index against it). Inside a change a picked removed line comes back at the
+/// added line beside it (`paired`): in its place when that one is picked too,
+/// right after it when it stays.
 pub fn revert(new: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
     let (base, ends) = lines_of(new);
     let total = base.len() as u32;
@@ -491,7 +542,8 @@ pub fn revert(new: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
             out.push(line(at));
             at += 1;
         }
-        for (li, l) in h.lines.iter().enumerate() {
+        for li in paired(&h.lines, false) {
+            let l = &h.lines[li];
             let picked = chosen.contains(&(hi, li));
             match l.kind {
                 b' ' => {
@@ -1270,7 +1322,9 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         let chosen = choose(&h, |l| l.kind == b'+' && l.new == Some(6));
         assert_eq!(revert(new, &h, &chosen), b"a\nB\nB2\nc\nd\n".to_vec());
         let chosen = choose(&h, |l| l.kind == b'-');
-        assert_eq!(revert(new, &h, &chosen), b"a\nb\nB\nB2\nc\nd\nafter d\n".to_vec());
+        // b comes back right after B, the line beside it (side by side pairs
+        // b with B), not above the change.
+        assert_eq!(revert(new, &h, &chosen), b"a\nB\nb\nB2\nc\nd\nafter d\n".to_vec());
         assert_eq!(revert(new, &h, &all(&h)), b"a\nb\nc\nd\n".to_vec());
     }
 
@@ -1294,5 +1348,213 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         let two = choose(&h, |l| l.new != Some(2));
         assert_eq!(forward(b"", &h, &two), b"x\nz\n".to_vec());
         assert_eq!(revert(b"x\ny\nz\n", &h, &two), b"y\n".to_vec());
+    }
+
+    // ------------------------------------------------ picks inside a change
+
+    /// One file's hunks from their @@ lines and lines alone.
+    fn hunk_of(body: &str) -> Vec<Raw> {
+        hunks(&format!("--- a/f\n+++ b/f\n{body}"))
+    }
+
+    /// The lines "-N" (removed, by its old number) and "+N" (added, by its
+    /// new number) name in H, as --lines writes them.
+    fn at(h: &[Raw], spec: &str) -> Chosen {
+        let want = picks(spec).unwrap();
+        choose(h, |l| {
+            want.iter().any(|p| match *p {
+                Pick::Old(n) => l.kind == b'-' && l.old == Some(n),
+                Pick::New(n) => l.kind == b'+' && l.new == Some(n),
+            })
+        })
+    }
+
+    /// A file's text from a list like "1-39 400 41 420 43-45": each word is
+    /// a line, and A-B is the lines A to B, each one's text its number.
+    fn file_of(list: &str) -> Vec<u8> {
+        let mut out = String::new();
+        for w in list.split_whitespace() {
+            match w.split_once('-').map(|(a, b)| (a.parse::<u32>(), b.parse::<u32>())) {
+                Some((Ok(a), Ok(b))) => (a..=b).for_each(|i| out.push_str(&format!("{i}\n"))),
+                _ => out.push_str(&format!("{w}\n")),
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// The order `paired` walks lines of these kinds in, both ways round.
+    fn order(kinds: &str) -> (Vec<usize>, Vec<usize>) {
+        let lines: Vec<RawLine> =
+            kinds.bytes().map(|kind| RawLine { kind, old: None, new: None, text: Vec::new(), last: false }).collect();
+        (paired(&lines, true), paired(&lines, false))
+    }
+
+    // Lines 39 to 43 of a file, each line's text its number, with 40-42
+    // changed to 400, 410 and 420: git shows one change, -40 -41 -42 +400
+    // +410 +420, and side by side shows 40|400, 41|410, 42|420.
+    const BUG: &str = "@@ -40,3 +40,3 @@\n-40\n-41\n-42\n+400\n+410\n+420\n";
+    // Three removed lines and two added ones: 10|100, 11|110, and 12 beside nothing.
+    const THREE_TWO: &str = "@@ -10,3 +10,2 @@\n-10\n-11\n-12\n+100\n+110\n";
+    // Two removed and three added: 10|100, 11|110, and 120 beside nothing.
+    const TWO_THREE: &str = "@@ -10,2 +10,3 @@\n-10\n-11\n+100\n+110\n+120\n";
+    // Two changes in one hunk, as git writes them with diff.interHunkContext
+    // set: 3-4 became 30-40, 7-8 became 70-80, and 5-6 between them stayed.
+    const TWO_IN_ONE: &str = "@@ -3,6 +3,6 @@\n-3\n-4\n+30\n+40\n 5\n 6\n-7\n-8\n+70\n+80\n";
+
+    #[test]
+    fn a_change_pairs_its_lines_as_side_by_side_does() {
+        // The k-th removed line beside the k-th added one; forward walks a
+        // pair removed half first, revert added half first.
+        assert_eq!(order("---+++"), (vec![0, 3, 1, 4, 2, 5], vec![3, 0, 4, 1, 5, 2]));
+        // A longer run's lines past the last pair come after the pairs.
+        assert_eq!(order("---++"), (vec![0, 3, 1, 4, 2], vec![3, 0, 4, 1, 2]));
+        assert_eq!(order("--+++"), (vec![0, 2, 1, 3, 4], vec![2, 0, 3, 1, 4]));
+        // Nothing beside them: only removed, only added.
+        assert_eq!(order("--"), (vec![0, 1], vec![0, 1]));
+        assert_eq!(order("++"), (vec![0, 1], vec![0, 1]));
+        // An unchanged line ends a change: 0 and 3 aren't a pair.
+        assert_eq!(order("- +"), (vec![0, 1, 2], vec![0, 1, 2]));
+        assert_eq!(order("-+ -++ "), (vec![0, 1, 2, 3, 4, 5, 6], vec![1, 0, 2, 4, 3, 5, 6]));
+        // So does a removed line after added ones.
+        assert_eq!(order("-+-+"), (vec![0, 1, 2, 3], vec![1, 0, 3, 2]));
+        assert_eq!(order("+-"), (vec![0, 1], vec![0, 1]));
+        assert_eq!(order(""), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_pair_picked_whole_changes_in_its_own_place() {
+        let old = file_of("1-45");
+        let new = file_of("1-39 400 410 420 43-45");
+        let h = hunk_of(BUG);
+        // rift discard --lines -41,+41: line 41 back as it was, the others still changed.
+        assert_eq!(revert(&new, &h, &at(&h, "-41,+41")), file_of("1-39 400 41 420 43-45"));
+        // rift stage --lines -41,+41: the index gets 410 in 41's place.
+        assert_eq!(forward(&old, &h, &at(&h, "-41,+41")), file_of("1-40 410 42-45"));
+        // The first pair and the last one.
+        assert_eq!(revert(&new, &h, &at(&h, "-40,+40")), file_of("1-39 40 410 420 43-45"));
+        assert_eq!(revert(&new, &h, &at(&h, "-42,+42")), file_of("1-39 400 410 42 43-45"));
+        assert_eq!(forward(&old, &h, &at(&h, "-40,+40")), file_of("1-39 400 41-45"));
+        assert_eq!(forward(&old, &h, &at(&h, "-42,+42")), file_of("1-41 420 43-45"));
+        // Two pairs of three.
+        assert_eq!(revert(&new, &h, &at(&h, "-40,+40,-42,+42")), file_of("1-39 40 410 42 43-45"));
+        assert_eq!(forward(&old, &h, &at(&h, "-40,+40,-42,+42")), file_of("1-39 400 41 420 43-45"));
+        // The whole change, and none of it, are what they always were.
+        assert_eq!(forward(&old, &h, &all(&h)), new);
+        assert_eq!(revert(&new, &h, &all(&h)), old);
+        assert_eq!(forward(&old, &h, &Chosen::new()), old);
+        assert_eq!(revert(&new, &h, &Chosen::new()), new);
+    }
+
+    #[test]
+    fn a_half_picked_alone_goes_right_after_the_half_that_stays() {
+        let old = file_of("1-45");
+        let new = file_of("1-39 400 410 420 43-45");
+        let h = hunk_of(BUG);
+        // Staging 410 alone: it goes in after 41, which stays.
+        assert_eq!(forward(&old, &h, &at(&h, "+41")), file_of("1-41 410 42-45"));
+        // Staging 41's removal alone: 41 goes, nothing comes in.
+        assert_eq!(forward(&old, &h, &at(&h, "-41")), file_of("1-40 42-45"));
+        // Bringing 41 back alone: it comes back after 410, which stays.
+        assert_eq!(revert(&new, &h, &at(&h, "-41")), file_of("1-39 400 410 41 420 43-45"));
+        // Throwing 410 away alone: it goes, and 41 stays removed.
+        assert_eq!(revert(&new, &h, &at(&h, "+41")), file_of("1-39 400 420 43-45"));
+        // A half of each of two pairs.
+        assert_eq!(forward(&old, &h, &at(&h, "+40,+42")), file_of("1-40 400 41 42 420 43-45"));
+        assert_eq!(revert(&new, &h, &at(&h, "-40,-42")), file_of("1-39 400 40 410 420 42 43-45"));
+    }
+
+    #[test]
+    fn a_line_beside_nothing_keeps_its_place_after_the_pairs() {
+        // Three removed, two added: 12 has nothing beside it.
+        let old = file_of("1-20");
+        let new = file_of("1-9 100 110 13-20");
+        let h = hunk_of(THREE_TWO);
+        // Brought back alone, 12 comes back below the added lines, where it was.
+        assert_eq!(revert(&new, &h, &at(&h, "-12")), file_of("1-9 100 110 12 13-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-10")), file_of("1-9 100 10 110 13-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-11,+11,-12")), file_of("1-9 100 11 12 13-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "-12")), file_of("1-11 13-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "+11")), file_of("1-11 110 12-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "+10,+11,-12")), file_of("1-9 10 100 11 110 13-20"));
+        // Two removed, three added: 120 has nothing beside it.
+        let new = file_of("1-9 100 110 120 12-20");
+        let h = hunk_of(TWO_THREE);
+        // Staged alone, 120 goes in after the change's removed lines.
+        assert_eq!(forward(&old, &h, &at(&h, "+12")), file_of("1-11 120 12-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "+10,+12")), file_of("1-9 10 100 11 120 12-20"));
+        assert_eq!(forward(&old, &h, &at(&h, "-11,+11,+12")), file_of("1-10 110 120 12-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "+12")), file_of("1-9 100 110 12-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-11")), file_of("1-9 100 110 11 120 12-20"));
+        assert_eq!(revert(&new, &h, &at(&h, "-10,-11")), file_of("1-9 100 10 110 11 120 12-20"));
+        assert_eq!(forward(&old, &h, &all(&h)), new);
+        assert_eq!(revert(&new, &h, &all(&h)), old);
+    }
+
+    #[test]
+    fn two_changes_in_one_hunk_and_picks_that_span_an_unchanged_line() {
+        let old = file_of("1-10");
+        let new = file_of("1 2 30 40 5 6 70 80 9 10");
+        let h = hunk_of(TWO_IN_ONE);
+        // Picks in both changes.
+        assert_eq!(forward(&old, &h, &at(&h, "-4,+4,+7")), file_of("1 2 3 40 5 6 7 70 8 9 10"));
+        assert_eq!(revert(&new, &h, &at(&h, "-3,-7,+7")), file_of("1 2 30 3 40 5 6 7 80 9 10"));
+        // A run of picks across the unchanged lines between them: only the
+        // changed lines in it are picked, and each change pairs on its own.
+        assert_eq!(forward(&old, &h, &at(&h, "-4:7,+4:7")), file_of("1 2 3 40 5 6 70 8 9 10"));
+        assert_eq!(revert(&new, &h, &at(&h, "-4:7,+4:7")), file_of("1 2 30 4 5 6 7 80 9 10"));
+        // An unchanged line itself, chosen, stays: there's nothing to pick in it.
+        let mut odd = Chosen::new();
+        odd.insert((0, 4));
+        assert_eq!((forward(&old, &h, &odd), revert(&new, &h, &odd)), (old.clone(), new.clone()));
+        // A removed line, an unchanged one, then an added one: two changes,
+        // not a pair. 2 went, X came after 3.
+        let h = hunk_of("@@ -2,2 +2,2 @@\n-2\n 3\n+X\n");
+        let (old, new) = (file_of("1-5"), file_of("1 3 X 4 5"));
+        assert_eq!(forward(&old, &h, &at(&h, "+3")), file_of("1 2 3 X 4 5"));
+        assert_eq!(forward(&old, &h, &at(&h, "-2")), file_of("1 3 4 5"));
+        assert_eq!(revert(&new, &h, &at(&h, "-2")), file_of("1 2 3 X 4 5"));
+        assert_eq!(revert(&new, &h, &at(&h, "+3")), file_of("1 3 4 5"));
+        // Two hunks, a pick in each, as git writes them with no context.
+        let h = hunk_of("@@ -3,2 +3,2 @@\n-3\n-4\n+30\n+40\n@@ -7,2 +7,2 @@\n-7\n-8\n+70\n+80\n");
+        let (old, new) = (file_of("1-10"), file_of("1 2 30 40 5 6 70 80 9 10"));
+        assert_eq!(forward(&old, &h, &at(&h, "+3,-8,+8")), file_of("1 2 3 30 4 5 6 7 80 9 10"));
+        assert_eq!(revert(&new, &h, &at(&h, "-3,-8,+8")), file_of("1 2 30 3 40 5 6 70 8 9 10"));
+    }
+
+    #[test]
+    fn a_last_line_with_no_newline_keeps_its_place_and_its_ending() {
+        // 2 and 3 (the last line, no newline) became 20, 30 and 40 (with
+        // one): git's note sits on 3, and 3 is still beside 30.
+        let h = hunk_of("@@ -2,2 +2,3 @@\n-2\n-3\n\\ No newline at end of file\n+20\n+30\n+40\n");
+        assert!(h[0].lines[1].last, "{:?}", h[0].lines);
+        let (old, new) = (b"1\n2\n3".to_vec(), b"1\n20\n30\n40\n".to_vec());
+        // 3 back alone comes after 30; in the middle now, it ends with a newline.
+        assert_eq!(revert(&new, &h, &at(&h, "-3")), b"1\n20\n30\n3\n40\n".to_vec());
+        assert_eq!(revert(&new, &h, &at(&h, "-3,+3")), b"1\n20\n3\n40\n".to_vec());
+        // Last again, it has none, as before.
+        assert_eq!(revert(&new, &h, &at(&h, "-3,+3,+4")), b"1\n20\n3".to_vec());
+        // 20 staged alone goes in after 2; 3 stays last, with no newline.
+        assert_eq!(forward(&old, &h, &at(&h, "+2")), b"1\n2\n20\n3".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "+3")), b"1\n2\n3\n30\n".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "-3,+3")), b"1\n2\n30\n".to_vec());
+        assert_eq!((forward(&old, &h, &all(&h)), revert(&new, &h, &all(&h))), (new.clone(), old.clone()));
+        // The other way round: 30, the new last line, has no newline.
+        let h = hunk_of("@@ -2,2 +2,2 @@\n-2\n-3\n+20\n+30\n\\ No newline at end of file\n");
+        let (old, new) = (b"1\n2\n3\n".to_vec(), b"1\n20\n30".to_vec());
+        assert_eq!(revert(&new, &h, &at(&h, "-2")), b"1\n20\n2\n30".to_vec());
+        assert_eq!(revert(&new, &h, &at(&h, "-3")), b"1\n20\n30\n3\n".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "+2")), b"1\n2\n20\n3\n".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "+3")), b"1\n2\n3\n30".to_vec());
+        assert_eq!((forward(&old, &h, &all(&h)), revert(&new, &h, &all(&h))), (new, old));
+    }
+
+    #[test]
+    fn crlf_lines_pair_and_keep_their_endings() {
+        let h = read(b"--- a/f\n+++ b/f\n@@ -2,2 +2,2 @@\n-b\r\n-c\r\n+B\r\n+C\r\n").remove("f").unwrap().hunks;
+        let (old, new) = (b"a\r\nb\r\nc\r\nd\r\n".to_vec(), b"a\r\nB\r\nC\r\nd\r\n".to_vec());
+        assert_eq!(revert(&new, &h, &at(&h, "-3")), b"a\r\nB\r\nC\r\nc\r\nd\r\n".to_vec());
+        assert_eq!(revert(&new, &h, &at(&h, "-3,+3")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "+2")), b"a\r\nb\r\nB\r\nc\r\nd\r\n".to_vec());
+        assert_eq!(forward(&old, &h, &at(&h, "-2,+2")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
     }
 }
