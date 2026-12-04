@@ -241,6 +241,16 @@ throws it away"); so is `rift stage` there without `--unstage`, since
 everything it shows is reviewed already. A file in a merge conflict is
 refused (`conflict`): that's git's to settle.
 
+Inside a change the lines pair up as side by side shows them: the first
+removed line beside the first added one, the second beside the second, and
+a longer run's last lines beside nothing. A pair picked whole changes in its
+own place: with lines 40 to 42 changed, `--lines -41,+41` stages, unstages
+or throws away line 41's change alone, and the lines around it stay as they
+are. A half picked alone goes right after the half that stays: an added line
+staged on its own goes in under the line it replaces, a removed line brought
+back on its own comes back under the line that replaced it, and a line beside
+nothing keeps its place after the pairs.
+
 Each answers with `undo`, a file in Rift's own folder; `rift undo` puts back
 exactly what was there, once, and refuses (`changed`) when the file or its
 index entry moved on since. It answers with `redo`: a snapshot, in the same
