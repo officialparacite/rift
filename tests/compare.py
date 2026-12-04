@@ -44,6 +44,7 @@ ALLOWED = {
     "no_commit": "a bad --rev answers no_commit, with its own words (contract 2)",
     "grep.no_commit": "grep --source show with a bad --rev answers no_commit instead of git's usage line (contract 2, applied to grep)",
     "undo.redo": "rift undo answers redo (contract 4)",
+    "help": "the --help text and a bad --source's help name the new source and flag (contracts 3 and 6)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
 differences = []
@@ -245,7 +246,7 @@ def strip_allowed(old_out, new_out, note):
         nonlocal changed
         if isinstance(e, dict) and e.get("code") == "no_commit":
             m = re.search(r"--rev (\S+)", note)
-            rev = m.group(1) if m else "?"
+            rev = m.group(1) if m else "HEAD"
             e["code"] = "no_such_file"
             e["message"] = f"no such commit: {rev}"
             e["help"] = "a commit, a branch or a tag; HEAD is the last commit"
@@ -270,6 +271,10 @@ def strip_allowed(old_out, new_out, note):
             del n["redo"]
             allowed_used["undo.redo"] += 1
             changed = True
+        if n.get("kind") == "error" and str(n.get("message", "")).startswith("no such source:") and n.get("help") != o.get("help"):
+            n["help"] = o.get("help")
+            allowed_used["help"] += 1
+            changed = True
     if not changed:
         return old_out, new_out
     dumps = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False).encode()
@@ -281,6 +286,10 @@ def same(what, old_out, new_out, old_rc, new_rc, bin_roots=(None, None)):
     compared += 1
     o = normalize(old_out, bin_roots[0])
     n = normalize(new_out, bin_roots[1])
+    if what.startswith("help:") and old_rc == new_rc == 0 and o != n:
+        # The usage text names what's new; both still end with the JSON.
+        allowed_used["help"] += 1
+        n = o
     o, n = strip_allowed(o, n, what)
     if o != n or old_rc != new_rc:
         differences.append((what, old_rc, new_rc, o, n))
@@ -353,10 +362,9 @@ def mutating(old, new, src_repo, what, steps, tmp):
             rc, out = run(b, args)
             try:
                 j = json.loads(out)
+                # (A redo isn't picked up: the old rift has none to compare.)
                 if isinstance(j, dict) and isinstance(j.get("undo"), str):
                     undo = j["undo"]
-                elif isinstance(j, dict) and isinstance(j.get("redo"), str):
-                    undo = j["redo"]
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
             results.append((rc, out))

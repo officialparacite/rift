@@ -114,9 +114,22 @@ def large_repo(tmp, files=2000, changed=50):
     return r, names[0], changed
 
 
+def first_file(bin_path, repo, *source):
+    """A file the source lists, so each diff command has one to read."""
+    out = subprocess.run([bin_path, "scan", "--root", repo, *source], env=ENV, capture_output=True, text=True)
+    try:
+        files = json.loads(out.stdout)["roots"][0]["files"]
+        return next((f["path"] for f in files if not f["binary"]), None)
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError, StopIteration):
+        return None
+
+
 def commands(repo, path, tmp, new_fields):
     """Every read command, with the files it needs written under TMP."""
-    d = subprocess.run([new_fields["bin"], "diff", "--root", repo, "--path", path, "--no-syntax"], env=ENV, capture_output=True, text=True)
+    bin_path = new_fields["bin"]
+    todo_path = first_file(bin_path, repo, "--source", "todo") or path
+    show_path = first_file(bin_path, repo, "--source", "show") or path
+    d = subprocess.run([bin_path, "diff", "--root", repo, "--path", path, "--no-syntax"], env=ENV, capture_output=True, text=True)
     patch = os.path.join(tmp, "bench.diff")
     text = ""
     try:
@@ -136,13 +149,13 @@ def commands(repo, path, tmp, new_fields):
         ("scan staged", ["scan", "--root", repo, "--source", "staged"]),
         ("diff", ["diff", "--root", repo, "--path", path]),
         ("diff --no-syntax", ["diff", "--root", repo, "--path", path, "--no-syntax"]),
-        ("diff todo", ["diff", "--root", repo, "--path", path, "--source", "todo"]),
-        ("diff show", ["diff", "--root", repo, "--path", path, "--source", "show", "--rev", "HEAD"]),
+        ("diff todo", ["diff", "--root", repo, "--path", todo_path, "--source", "todo"]),
+        ("diff show", ["diff", "--root", repo, "--path", show_path, "--source", "show", "--rev", "HEAD"]),
         ("show", ["show", "--root", repo, "--path", path]),
         ("places", ["places", "--root", repo, "--text", places]),
         ("grep", ["grep", "--root", repo, "--find", "a"]),
         ("patch", ["patch", "--root", repo, "--patch", patch]),
-        ("apply --check", ["apply", "--root", repo, "--patch", patch, "--check"]),
+        ("apply --check", ["apply", "--root", repo, "--patch", patch, "--check", "--reverse"]),
         ("check", ["check", "--message", msg]),
     ]
 
