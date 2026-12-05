@@ -12,7 +12,9 @@ commands run on the same repository; a mutating command runs on two fresh
 identical copies, one per binary, and the copies' files, index and status are
 compared after. Zero differences are allowed, except the fields a newer
 protocol adds, each listed in ALLOWED and reported when it was used (and only
-when the old answer hasn't them).
+when the old answer hasn't them). A newer field that says something git can
+say itself is checked against git too: each file's `index` against git's own
+status of the repository, in every scan and diff read as it is (INDEX).
 
 A change whose old last line has no newline has git's "\\ No newline at end
 of file" note between its removed and added lines. The new rift pairs those
@@ -68,8 +70,11 @@ ALLOWED = {
     "help": "the --help text and a bad --source's help name the new source and flag (contracts 3 and 6)",
     "split": "line picks that split a change put lines where the design pairs them, not in diff order (each checked against the design: SPLIT above)",
     "marks": "a change whose removed lines end with git's no-newline note: its pairs' changed words are marked (each listed: MARKS above)",
+    "index": "scan and diff: each file's index object (git status's hI; null for an untracked file, a conflict and a commit's files), checked against git's own status where the repository is read as it is (INDEX)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
+# The index ids checked against git's own status (read commands only).
+index_checked = {"files": 0, "ids": set(), "null": 0}
 differences = []
 compared = 0
 
@@ -374,6 +379,13 @@ def strip_allowed(old_out, new_out, note):
                     allowed_used["commit.parent"] += 1
                     changed = True
                 fix_error(root.get("error"), then.get("error"))
+                then_files = then.get("files") if isinstance(then.get("files"), list) else []
+                for k, f in enumerate(root.get("files") or []):
+                    t = then_files[k] if k < len(then_files) and isinstance(then_files[k], dict) else {}
+                    if take_index(f, t):
+                        changed = True
+        if n.get("kind") == "diff" and take_index(n.get("file"), was.get("file") if isinstance(was.get("file"), dict) else {}):
+            changed = True
         if n.get("kind") == "error":
             fix_error(n, was)
         if n.get("kind") == "undone" and "redo" in n and "redo" not in was:
@@ -418,10 +430,92 @@ def show_diff(o, n):
         print(f"      {line}")
 
 
+def take_index(f, then):
+    """A file's `index` taken out of the new answer when the old one hasn't
+    it, if it has the form git's ids have (null for an untracked file and a
+    conflict): what it says is checked against git itself by read_cmds."""
+    if not isinstance(f, dict) or "index" not in f or (isinstance(then, dict) and "index" in then):
+        return False
+    v = f["index"]
+    if v is not None and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", v)):
+        return False
+    if (f.get("untracked") or f.get("conflict")) and v is not None:
+        return False
+    del f["index"]
+    allowed_used["index"] += 1
+    return True
+
+
+def status_ids(root):
+    """Each changed path's index object as git's own status gives it (its hI,
+    read here, not by rift), as (path, id) pairs: None for an untracked file
+    and a conflict. None when ROOT isn't in a repository."""
+    top = git(root, "rev-parse", "--show-toplevel", check=False).strip()
+    if not top:
+        return None
+    fields = git(top, "status", "--porcelain=v2", "-z", "-uall", check=False).split("\0")
+    pairs, i = [], 0
+    while i < len(fields):
+        f = fields[i]
+        i += 1
+        if f.startswith("1 "):
+            p = f.split(" ", 8)
+            pairs.append((p[8], p[7]))
+        elif f.startswith("2 "):
+            p = f.split(" ", 9)
+            pairs.append((p[9], p[7]))
+            i += 1
+        elif f.startswith("u "):
+            pairs.append((f.split(" ", 10)[10], None))
+        elif f.startswith("? "):
+            pairs.append((f[2:], None))
+    return pairs
+
+
+def check_index(what, args, out):
+    """The new rift's `index` for every file a read lists (scan) or reads
+    (diff), against git's own status of the same repository right after: a
+    commit's own files have none."""
+    try:
+        j = json.loads(out)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return
+    if not isinstance(j, dict):
+        return
+    show = "--source" in args and args[args.index("--source") + 1] == "show"
+    files = []
+    if j.get("kind") == "scan":
+        for root in j.get("roots") or []:
+            if isinstance(root, dict) and root.get("repo"):
+                files += [(root.get("given") or root["root"], f) for f in root.get("files") or []]
+    elif j.get("kind") == "diff" and isinstance(j.get("file"), dict):
+        files = [(args[args.index("--root") + 1], j["file"])]
+    asked = {}
+    global compared
+    for root, f in files:
+        compared += 1
+        index_checked["files"] += 1
+        if show:
+            ok = "index" in f and f["index"] is None
+        else:
+            if root not in asked:
+                asked[root] = status_ids(root) or []
+            ok = (f.get("path"), f.get("index", "<missing>")) in asked[root]
+        if f.get("index") is None:
+            index_checked["null"] += 1
+        else:
+            index_checked["ids"].add(f["index"])
+        if not ok:
+            differences.append((f"{what}: {f.get('path')}'s index", 0, 0, b"", json.dumps(f).encode()))
+            print(f"DIFF  {what}: {f.get('path')}'s index is {f.get('index', '<missing>')!r}, git's status says {[p for p in asked.get(root, []) if p[0] == f.get('path')]!r}")
+
+
 def read_cmds(old, new, what, args):
     orc, oout = run(old, args)
     nrc, nout = run(new, args)
     same(f"{what}: rift {' '.join(args)}", oout, nout, orc, nrc)
+    if args[0] in ("scan", "diff") and nrc == 0:
+        check_index(f"{what}: rift {' '.join(args)}", args, nout)
     return oout
 
 
@@ -1149,6 +1243,9 @@ def main():
     for k, n in allowed_used.items():
         if n:
             print(f"  allowed {n}x: {ALLOWED[k]}")
+    if index_checked["files"]:
+        print(f"  INDEX: {index_checked['files']} files' index checked against git's own status "
+              f"({len(index_checked['ids'])} different ids, {index_checked['null']} null)")
     if differences:
         print("differences:")
         for d in differences:
