@@ -310,7 +310,9 @@ fn do_scan(f: &Flags) -> Result<Value> {
     let source = &f.source;
     let roots = run::each(f.roots.iter().map(|given| move || scan_one(given, source)).collect());
     // A git too old for Rift is the whole run's refusal, not each folder's.
-    run::gate()?;
+    if roots.iter().any(|r| r["error"]["code"] == "old_git") {
+        run::gate()?;
+    }
     Ok(json!({ "rift": 1, "kind": "scan", "roots": roots }))
 }
 

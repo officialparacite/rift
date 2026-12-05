@@ -143,34 +143,47 @@ pub const ITA: &str = "--ita-invisible-in-index";
 
 /// The repository's top and its common dir from WHERE's answer; None when
 /// the folder isn't in a repository, which isn't an error: changes get into
-/// such a folder through Rift, and the panel says so.
+/// such a folder through Rift, and the panel says so. It is the first thing
+/// every command reads, so this is where a git too old for Rift is refused
+/// (`run::gate`), before any of its answers about a repository is used: one
+/// that knows `--path-format` (2.31) is new enough without being asked, and
+/// a folder that isn't in a repository has nothing of git's to use.
 fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
     let out = out?;
     if !out.ok() {
         // "not a git repository", or on a folder of its own filesystem
         // (Linux's /tmp is one) "not a git repository (or any parent up to
         // mount point /tmp)" with "Stopping at filesystem boundary" under it:
-        // either way, no repository, which isn't an error.
+        // either way, no repository, which isn't an error (and nothing of
+        // git's to use).
         let all = out.err.to_lowercase();
         if all.contains("not a git repository") || all.contains("stopping at filesystem boundary") {
             return Ok(None);
         }
+        // Anything else may be a git too old to know an option (before 2.15,
+        // --no-optional-locks).
+        crate::run::gate()?;
         let why = out.why();
         return Err(Error::new(Code::GitFailed, format!("git rev-parse: {why}")).at(dir.display().to_string()));
     }
     let text = out.text();
     let lines: Vec<&str> = text.lines().collect();
     let (top, common) = match lines.iter().position(|l| *l == NO_FORMAT) {
-        // The top, the common dir as git writes it, and absolute.
-        None => (lines.first().copied(), lines.get(2).map(|c| c.trim().to_string())),
-        // A git before 2.31: the common dir is the line before the option,
-        // relative to DIR (where git ran) unless it's absolute. And before
-        // 2.25 --show-toplevel prints nothing where there is no work tree (a
-        // .git folder, a bare repository) instead of failing.
-        Some(at) => (
-            (at == 2).then(|| lines[0]),
-            at.checked_sub(1).map(|i| real_path(&dir.join(lines[i].trim())).display().to_string()),
-        ),
+        // The top, the common dir as git writes it, and absolute: a git 2.31
+        // or newer.
+        None => {
+            crate::run::new_enough();
+            (lines.first().copied(), lines.get(2).map(|c| c.trim().to_string()))
+        }
+        // A git before 2.31 (if it's new enough for Rift at all): the common
+        // dir is the line before the option, relative to DIR (where git ran)
+        // unless it's absolute. And before 2.25 --show-toplevel prints
+        // nothing where there is no work tree (a .git folder, a bare
+        // repository) instead of failing.
+        Some(at) => {
+            crate::run::gate()?;
+            ((at == 2).then(|| lines[0]), at.checked_sub(1).map(|i| real_path(&dir.join(lines[i].trim())).display().to_string()))
+        }
     };
     let Some(top) = top else {
         // As git 2.25 and newer say it.

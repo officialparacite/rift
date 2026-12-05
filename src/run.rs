@@ -142,14 +142,8 @@ const UNSET: &[&str] = &[
 /// and quotes the rest beside its own English). GNU gettext reads LANGUAGE
 /// ahead of LC_ALL, LC_MESSAGES and LANG, and C there means no translation,
 /// so nothing but the messages changes: not the character set, and not the
-/// locale git's filters and hooks run in. The first one starts the check of
-/// git's version (`gate`) alongside it.
+/// locale git's filters and hooks run in.
 fn command(cwd: &Path) -> Command {
-    checking();
-    base(cwd)
-}
-
-fn base(cwd: &Path) -> Command {
     let mut cmd = Command::new(program());
     cmd.args(PINS);
     cmd.env("LANGUAGE", "C");
@@ -166,13 +160,13 @@ fn base(cwd: &Path) -> Command {
 /// answers Rift as the newest gits do (where an older one lacks an option,
 /// Rift gets the same answer without it: `scan::WHERE`, `scan::ITA`, the
 /// fsmonitor pin in `READ`); an older git would answer some reads wrongly,
-/// so Rift refuses it (`gate`) and runs nothing. Why this line: `git
-/// --no-optional-locks` is 2.15 (without it a read can rewrite the index
-/// under the folder watch, and no option or variable older gits know says
-/// the same), and 2.15 and 2.16 before 2.16.3 write a file moved in the work
-/// tree and added with `git add -N` into the status wrongly (the old name
-/// alone, as a rename), which no other read puts right. 2.17 is the first
-/// release with neither.
+/// so Rift refuses it (`gate`) and uses none of its answers. Why this line:
+/// `git --no-optional-locks` is 2.15 (without it a read can rewrite the
+/// index under the folder watch, and no option or variable older gits know
+/// says the same), and 2.15 and 2.16 before 2.16.3 write a file moved in
+/// the work tree and added with `git add -N` into the status wrongly (the
+/// old name alone, as a rename), which no other read puts right. 2.17 is
+/// the first release with neither.
 pub const OLDEST: (u32, u32) = (2, 17);
 
 /// A git's version, as `git --version` says it.
@@ -204,7 +198,7 @@ pub fn version() -> Option<&'static Version> {
     static V: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
     V.get_or_init(|| {
         let began = std::time::Instant::now();
-        let out = base(Path::new("/")).arg("--version").output().ok()?;
+        let out = command(Path::new("/")).arg("--version").output().ok()?;
         if crate::timing::on() {
             crate::timing::took("git --version", began);
         }
@@ -213,21 +207,28 @@ pub fn version() -> Option<&'static Version> {
     .as_ref()
 }
 
-/// Starts asking for git's version, once, on a thread of its own: the
-/// first git Rift runs doesn't wait for it, only `gate` does.
-fn checking() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        std::thread::spawn(|| {
-            version();
-        });
-    });
+/// Whether git has shown it is new enough without being asked: one that
+/// knows `rev-parse --path-format` (2.31, `scan::WHERE`) is. Asking costs a
+/// process of its own (about 4 ms of a machine's time on macOS, where a
+/// scan takes about 30), so the newer gits nearly everyone has are never
+/// asked.
+static NEW_ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says this git has shown it is new enough (`NEW_ENOUGH`).
+pub fn new_enough() {
+    NEW_ENOUGH.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Refuses a git older than `OLDEST` (once its version is known, from
-/// `git --version`): `old_git`, saying both versions. A git whose version
-/// can't be read is let through.
+/// Refuses a git older than `OLDEST`: `old_git`, saying both versions.
+/// Nothing to ask once git has shown it is new enough (`new_enough`);
+/// otherwise `git --version` says, once per run. A git whose version can't
+/// be read is let through. Every write passes it first, and where a
+/// repository is (`scan::where_of`, every command's first read) passes it
+/// before any answer is used.
 pub fn gate() -> Result<()> {
+    if NEW_ENOUGH.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
     refuse(version())
 }
 
@@ -364,8 +365,9 @@ pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Resul
 }
 
 /// Runs CMD and reads its answer. A git that writes (WRITE) runs only once
-/// git's version has passed `gate`; a read runs alongside the version check
-/// and its answer is held back until the check has passed.
+/// git's version has passed `gate`. A read runs at once: every command's
+/// first read says where the repository is, and `scan::where_of` passes the
+/// gate before Rift uses any answer.
 fn at(mut cmd: Command, cwd: &Path, write: bool) -> Result<Out> {
     if write {
         gate()?;
@@ -376,9 +378,6 @@ fn at(mut cmd: Command, cwd: &Path, write: bool) -> Result<Out> {
         // (Without the pins, which every call has.)
         let args: Vec<String> = cmd.get_args().skip(PINS.len()).map(|a| a.to_string_lossy().into_owned()).collect();
         crate::timing::took(&format!("git {}", args.join(" ")), began);
-    }
-    if !write {
-        gate()?;
     }
     match out {
         Ok(o) => Ok(Out {

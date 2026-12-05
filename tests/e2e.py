@@ -2747,41 +2747,36 @@ try:
         os.chmod(os.path.join(d, "git"), 0o755)
         return d
 
-    # Where a git's own arguments start (after -c pairs and options like
-    # --no-optional-locks), in a stand-in.
-    WORD = '''
-def word(args):
-    i = 0
-    while i < len(args) and args[i].startswith("-") and args[i] != "--version":
-        i += 2 if args[i] == "-c" else 1
-    return i
-'''
-    # A git too old for rift: it says 2.14.6, writes every call down, and
-    # does the rest as this git.
-    TOO_OLD = '''import json, os, sys
-args = sys.argv[1:]
-with open(os.environ["RIFT_TEST_GIT_LOG"], "a") as fh:
-    fh.write(json.dumps(args) + "\\n")
-if "--version" in args:
-    print("git version 2.14.6")
-    sys.exit(0)
-os.execv(os.environ["RIFT_TEST_REAL_GIT"], [os.environ["RIFT_TEST_REAL_GIT"], *args])
-'''
-    # An older git, in the ways rift could tell.
-    OLDER = '''import os, re, subprocess, sys
+    # One stand-in for every part, told by rift's environment (which rift
+    # passes on to git) what to be: RIFT_TEST_REAL_GIT does the work,
+    # RIFT_TEST_SAYS is the version it says (else the real git's own),
+    # RIFT_TEST_LIKE what older git it answers as ("2.14": it doesn't know
+    # --no-optional-locks; "2.18": rev-parse as before 2.31 and 2.25, the
+    # diffs that compare the index as before 2.19, a time in UTC as before
+    # 2.45), and RIFT_TEST_GIT_LOG where it writes down every call.
+    STAND_IN = r"""import json, os, re, subprocess, sys
 REAL = os.environ["RIFT_TEST_REAL_GIT"]
+SAYS, LIKE, LOG = os.environ.get("RIFT_TEST_SAYS"), os.environ.get("RIFT_TEST_LIKE", ""), os.environ.get("RIFT_TEST_GIT_LOG")
 args = sys.argv[1:]
-''' + WORD + '''
-i = word(args)
-if i < len(args) and args[i] == "--version":
-    print("git version 2.18.0")
+if LOG:
+    with open(LOG, "a") as fh:
+        fh.write(json.dumps(args) + "\n")
+# Where git's own arguments start (after -c pairs and options like --no-optional-locks).
+i = 0
+while i < len(args) and args[i].startswith("-") and args[i] != "--version":
+    i += 2 if args[i] == "-c" else 1
+if SAYS and i < len(args) and args[i] == "--version":
+    print(f"git version {SAYS}")
     sys.exit(0)
+if LIKE == "2.14" and "--no-optional-locks" in args[:i]:
+    sys.stderr.write("Unknown option: --no-optional-locks\nusage: git [--version] [--help] [-C <path>] [-c name=value]\n")
+    sys.exit(129)
 pre, sub, rest = args[:i], (args[i] if i < len(args) else ""), args[i + 1:]
 
 def real(more):
     return subprocess.run([REAL, *pre, *more], capture_output=True)
 
-if sub == "rev-parse" and "--path-format=absolute" in rest:
+if LIKE == "2.18" and sub == "rev-parse" and "--path-format=absolute" in rest:
     # Before 2.31 an option rev-parse doesn't know comes back as a line; before
     # 2.25 --show-toplevel prints nothing where there is no work tree.
     setup = real(["rev-parse", "--git-dir"])
@@ -2791,7 +2786,7 @@ if sub == "rev-parse" and "--path-format=absolute" in rest:
     out = b""
     for a in rest:
         if a == "--path-format=absolute":
-            out += a.encode() + b"\\n"
+            out += a.encode() + b"\n"
             continue
         r = real(["rev-parse", a])
         if r.returncode != 0 and b"must be run in a work tree" in r.stderr:
@@ -2802,21 +2797,27 @@ if sub == "rev-parse" and "--path-format=absolute" in rest:
         out += r.stdout
     sys.stdout.buffer.write(out)
     sys.exit(0)
-if sub == "diff" and "--ita-invisible-in-index" not in rest:
+if LIKE == "2.18" and sub == "diff" and "--ita-invisible-in-index" not in rest:
     # Before 2.19 a file added with -N is in the index, as an empty one, in
     # the diffs that compare the index (not in one from a commit to the files).
     upto = rest[:rest.index("--")] if "--" in rest else rest
     tree = any(a == "HEAD" or re.fullmatch(r"[0-9a-f]{40}", a) for a in upto)
     if "--cached" in upto or not tree:
         rest = ["--ita-visible-in-index", *rest]
-if sub == "show" and any("%aI" in a for a in rest):
+if LIKE == "2.18" and sub == "show" and any("%aI" in a for a in rest):
     # Before 2.45 a strict ISO time in UTC ends +00:00, not Z.
     r = real([sub, *rest])
-    sys.stdout.buffer.write(re.sub(rb"(T\\d\\d:\\d\\d:\\d\\d)Z(?=\\x00)", rb"\\1+00:00", r.stdout))
+    sys.stdout.buffer.write(re.sub(rb"(T\d\d:\d\d:\d\d)Z(?=\x00)", rb"\1+00:00", r.stdout))
     sys.stderr.buffer.write(r.stderr)
     sys.exit(r.returncode)
 os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
-'''
+"""
+    STAND_INS = stand_in("stand-in-git", STAND_IN)
+    # The stand-ins: an older git rift supports, and two too old for it (one
+    # that fails at --no-optional-locks, one that doesn't).
+    OLDER = {"RIFT_TEST_SAYS": "2.18.0", "RIFT_TEST_LIKE": "2.18"}
+    TOO_OLD = [{"RIFT_TEST_SAYS": "2.14.6", "RIFT_TEST_LIKE": "2.14"}, {"RIFT_TEST_SAYS": "2.16.2", "RIFT_TEST_LIKE": "2.18"}]
+
     too_old_gits = [g for g in OLD_GITS if version_of(g)[0] < OLDEST]
     older_gits = [g for g in OLD_GITS if version_of(g)[0] >= OLDEST]
     print(f"    (older gits: {', '.join(version_of(g)[1] for g in OLD_GITS) or 'none given: RIFT_OLD_GITS; the stand-ins play them'})")
@@ -3016,6 +3017,9 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
         write(m, json.dumps({"rift": 1, "places": [{"file": "a.txt", "lines": [1, 1], "code": "one", "replace_with": "ONE"}]}))
         text = os.path.join(TMP3, "too-old", "reply.txt")
         write(text, "a.txt:1\n")
+        # A folder that isn't in a repository, with a file the message changes.
+        plain = os.path.join(TMP3, "too-old", "plain")
+        write(f"{plain}/a.txt", "one\n")
         undo = rift("stage", "--root", r, "--path", "new.txt")["undo"]
         git(r, "reset", "-q", "--", "new.txt")
         before = (tree_of(r), git(r, "ls-files", "-s"), open(f"{r}/.git/index", "rb").read())
@@ -3025,11 +3029,16 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
                 ["discard", "--root", r, "--path", "a.txt", "--lines", "-2,+2"], ["discard", "--root", r, "--path", "new.txt"], ["undo", "--root", r, "--undo", undo],
                 ["patch", "--root", r, "--message", m], ["apply", "--root", r, "--message", m], ["apply", "--root", r, "--message", m, "--check"],
                 ["propose", "--root", r, "--message", m, "--from", "me"], ["show", "--root", r, "--path", "a.txt"], ["places", "--root", r, "--text", text],
-                ["grep", "--root", r, "--find", "TWO"], ["apply", "--root", os.path.join(TMP3, "too-old"), "--message", m]]
-        sets = [(stand_in("too-old-git", TOO_OLD), "2.14.6", True)] + [(os.path.dirname(g), version_of(g)[1], False) for g in too_old_gits]
-        for gits, said, logged in sets:
+                ["grep", "--root", r, "--find", "TWO"], ["apply", "--root", plain, "--message", m], ["apply", "--root", plain, "--message", m, "--check"]]
+        # What git isn't asked about at all: a file in a folder that isn't in
+        # a repository. A git that fails where the repository is (before
+        # 2.15, at --no-optional-locks) is refused there too.
+        plain_reads = [["show", "--root", plain, "--path", "a.txt"], ["places", "--root", plain, "--text", text]]
+        sets = [(STAND_INS, like["RIFT_TEST_SAYS"], like) for like in TOO_OLD] + [(os.path.dirname(g), version_of(g)[1], None) for g in too_old_gits]
+        for gits, said, like in sets:
+            logged = like is not None
             open(log, "w").close()
-            env = git_env(gits, RIFT_TEST_GIT_LOG=log, RIFT_TEST_REAL_GIT=REAL_GIT)
+            env = git_env(gits, RIFT_TEST_GIT_LOG=log, RIFT_TEST_REAL_GIT=REAL_GIT, **(like or {}))
             for args in cmds:
                 res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
                 out = json.loads(res.stdout)
@@ -3037,10 +3046,17 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
                 assert out["message"] == f"rift needs git {OLDEST[0]}.{OLDEST[1]} or newer; this machine has git {said}", out
                 assert f"is git {said}" in out["help"] and "/git is" in out["help"], out
             assert (tree_of(r), git(r, "ls-files", "-s"), open(f"{r}/.git/index", "rb").read()) == before, f"git {said} changed the repository"
+            assert open(f"{plain}/a.txt").read() == "one\n", f"git {said} changed the plain folder"
+            fails_at_locks = (like or {}).get("RIFT_TEST_LIKE") == "2.14" or (like is None and version_of(os.path.join(gits, "git"))[0] < (2, 15))
+            for args in plain_reads:
+                res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+                out = json.loads(res.stdout)
+                assert out.get("code") == "old_git" if fails_at_locks else out.get("kind") in ("show", "places"), (said, args, out)
             if logged:
                 calls = [json.loads(line) for line in open(log)]
                 asked = [c for c in calls if "--version" in c]
-                assert len(asked) == len(cmds), f"{len(asked)} version checks in {len(cmds)} runs"
+                runs = len(cmds) + (len(plain_reads) if fails_at_locks else 0)
+                assert len(asked) == runs, f"{len(asked)} version checks in {runs} runs"
                 writes = [c for c in calls if "--no-optional-locks" not in c and "--version" not in c]
                 assert not writes, f"ran git that writes: {writes[:3]}"
             # What needs no git still answers (--help: its text, then its JSON).
@@ -3050,7 +3066,52 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
                 assert res.returncode == 0 and last["kind"] in ("version", "check", "help"), (args, res.stdout[-200:])
         print(f"    (refused: {', '.join(s for _, s, _ in sets)})")
 
-    ok(f"a git older than {OLDEST[0]}.{OLDEST[1]} is refused, its version asked once per run: every command that runs git answers old_git with both versions and the git's path, before anything is written; check, version and --help still answer", check_too_old)
+    ok(f"a git older than {OLDEST[0]}.{OLDEST[1]} is refused, its version asked once per run: every command that reads a repository or writes answers old_git with both versions and the git's path, before anything is written; a file in a plain folder is still shown (unless git fails before it can tell); check, version and --help still answer", check_too_old)
+
+    def check_version_asked_only_when_needed():
+        """A git that shows it knows rev-parse --path-format (2.31 and newer)
+        is never asked its version: asking costs a process. An older one is
+        asked once per run. A folder that isn't in a repository asks nothing,
+        but before git writes."""
+        log = os.path.join(TMP3, "asked.log")
+        r = os.path.join(TMP3, "asked", "repo")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/a.txt", "one\ntwo\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "one")
+        write(f"{r}/a.txt", "one\nTWO\n")
+        write(f"{r}/new.txt", "new\n")
+        plain = os.path.join(TMP3, "asked", "plain")
+        write(f"{plain}/a.txt", "one\n")
+        m = os.path.join(TMP3, "asked", "m.json")
+        write(m, json.dumps({"rift": 1, "places": [{"file": "a.txt", "lines": [1, 1], "code": "one", "replace_with": "ONE"}]}))
+        text = os.path.join(TMP3, "asked", "reply.txt")
+        write(text, "a.txt:1\n")
+        repo_runs = [["scan", "--root", r, "--root", plain], ["scan", "--root", r, "--source", "staged"], ["diff", "--root", r, "--path", "a.txt"],
+                     ["grep", "--root", r, "--find", "TWO"], ["show", "--root", r, "--path", "a.txt"], ["places", "--root", r, "--text", text],
+                     ["patch", "--root", r, "--message", m], ["stage", "--root", r, "--path", "a.txt", "--lines", "-2,+2"],
+                     ["stage", "--root", r, "--path", "a.txt", "--unstage"], ["discard", "--root", r, "--path", "new.txt"]]
+        plain_runs = [["show", "--root", plain, "--path", "a.txt"], ["places", "--root", plain, "--text", text], ["scan", "--root", plain]]
+        plain_writes = [["apply", "--root", plain, "--message", m, "--check"]]
+        # (name, the git doing the work, what the stand-in plays, version checks a repository's run makes)
+        sets = [("this git", REAL_GIT, {}, 0), ("the stand-in for 2.18", REAL_GIT, OLDER, 1)]
+        sets += [(f"git {version_of(g)[1]}", g, {}, 0 if version_of(g)[0] >= (2, 31) else 1) for g in older_gits]
+        for name, real, like, per_run in sets:
+            env = git_env(STAND_INS, RIFT_TEST_GIT_LOG=log, RIFT_TEST_REAL_GIT=real, **like)
+            for runs, want in ((repo_runs, per_run), (plain_runs, 0), (plain_writes, 1)):
+                for args in runs:
+                    open(log, "w").close()
+                    res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+                    assert res.returncode == 0, (name, args, res.stdout[:300])
+                    asked = sum(1 for line in open(log) if "--version" in json.loads(line))
+                    assert asked == want, f"{name}: rift {' '.join(args)} asked git its version {asked} times, not {want}"
+            git(r, "checkout", "-q", "--", "a.txt")
+            write(f"{r}/a.txt", "one\nTWO\n")
+            write(f"{r}/new.txt", "new\n")
+        print(f"    ({len(sets)} gits: {', '.join(n for n, *_ in sets)})")
+
+    ok("a git that knows rev-parse --path-format (2.31 and newer) is never asked its version, an older one once per run; a folder that isn't in a repository asks nothing but before git writes there", check_version_asked_only_when_needed)
 
     def check_older_gits_alike():
         """On every older git rift supports (and the stand-in for one), every
@@ -3060,7 +3121,7 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
         .git that is a link), a file added with -N, a merge, a commit's time
         in UTC, a .git folder as the root. A bare repository is refused by
         both, in each git's own words."""
-        sets = [("stand-in", stand_in("older-git", OLDER), REAL_GIT)] + [(f"git-{version_of(g)[1]}", os.path.dirname(g), g) for g in older_gits]
+        sets = [("stand-in", STAND_INS, REAL_GIT)] + [(f"git-{version_of(g)[1]}", os.path.dirname(g), g) for g in older_gits]
 
         def compare(item):
             label, gits, maker = item
@@ -3068,7 +3129,7 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
             os.makedirs(top)
             R = older_repos(maker, top)
             reads, steps = older_runs(top, R)
-            env = git_env(gits, RIFT_TEST_REAL_GIT=REAL_GIT)
+            env = git_env(gits, RIFT_TEST_REAL_GIT=REAL_GIT, **(OLDER if label == "stand-in" else {}))
             this = answers_with(git_env(), top, R, reads, steps, f"{label}-this")
             older = answers_with(env, top, R, reads, steps, f"{label}-older")
             # A .git folder and a bare repository have no work tree: refused
