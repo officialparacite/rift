@@ -7,14 +7,24 @@ Makes repositories with every kind of change the end-to-end tests make (new,
 deleted, renamed, binary, CRLF, no last newline, conflicts, staged and partly
 staged files, odd names, a folder inside a repository, several roots, a plain
 folder, a repository with no commit, a detached head, a linked worktree,
-`diff.relative` set) and runs both binaries over the same commands. Read
+`diff.relative` set, merges) and runs both binaries over the same commands. Read
 commands run on the same repository; a mutating command runs on two fresh
 identical copies, one per binary, and the copies' files, index and status are
 compared after. Zero differences are allowed, except the fields a newer
 protocol adds, each listed in ALLOWED and reported when it was used (and only
 when the old answer hasn't them). A newer field that says something git can
 say itself is checked against git too: each file's `index` against git's own
-status of the repository, in every scan and diff read as it is (INDEX).
+status of the repository, in every scan and diff read as it is (INDEX), and
+each commit's `parents` against git's own rev-list.
+
+A merge commit is read against its first parent by the new rift; 76b731d
+took git's combined diff, which has no hunks rift reads and names only the
+files that differ from every parent. In a read of a merge (scan, diff and
+grep with --source show) the files, the hunks and the finds may differ, and
+only after the new answer's are checked against git's own diff of the
+merge's first parent and the merge (git diff, not git show): then they are
+taken back to the old answer's, so anything else that differs still shows.
+Each such read is listed (MERGE) with what each rift said.
 
 A change whose old last line has no newline has git's "\\ No newline at end
 of file" note between its removed and added lines. The new rift pairs those
@@ -71,6 +81,8 @@ ALLOWED = {
     "split": "line picks that split a change put lines where the design pairs them, not in diff order (each checked against the design: SPLIT above)",
     "marks": "a change whose removed lines end with git's no-newline note: its pairs' changed words are marked (each listed: MARKS above)",
     "index": "scan and diff: each file's index object (git status's hI; null for an untracked file, a conflict and a commit's files), checked against git's own status where the repository is read as it is (INDEX)",
+    "commit.parents": "scan --source show: how many parents the commit has (checked against git's own rev-list)",
+    "merge": "a merge read against its first parent: its files, hunks and grep finds, each checked against git's own diff of the first parent and the merge (MERGE above)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
 # The index ids checked against git's own status (read commands only).
@@ -260,6 +272,69 @@ def make_grep_big(tmp):
     return r
 
 
+def make_merges(tmp):
+    """Merges: a clean one, one with conflicts resolved by hand (with lines
+    neither side had), an octopus, one that keeps only its first parent's
+    side (-s ours), and one whose second parent brings a rename, a deletion,
+    a binary file and a CRLF file; uncommitted changes on top. Returns the
+    repository and the revs to read, each a merge or not."""
+    r = os.path.join(tmp, "merges")
+    os.makedirs(r)
+    git(r, "init", "-q", "-b", "main", ".")
+    nums = lambda first, last: "".join(f"{i}\n" for i in range(first, last + 1))
+    write(f"{r}/a.txt", nums(1, 30))
+    write(f"{r}/b.rs", "fn b() -> u32 {\n    1\n}\n")
+    write(f"{r}/c.txt", "base\n")
+    write(f"{r}/moved.txt", nums(1, 8))
+    write(f"{r}/gone.txt", "going\n")
+    write(f"{r}/crlf.txt", "one\r\ntwo\r\n")
+    write(f"{r}/img.bin", b"\x00\x01\x02")
+    write(f"{r}/keep.txt", "keep\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "base")
+    git(r, "checkout", "-qb", "clean")
+    write(f"{r}/b.rs", "fn b() -> u32 {\n    2 // from clean\n}\n")
+    write(f"{r}/new-clean.txt", "new from clean\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "clean")
+    git(r, "checkout", "-qb", "side", "main")
+    write(f"{r}/a.txt", nums(1, 30).replace("\n3\n", "\nTHREE\n").replace("\n20\n", "\ntwenty\n"))
+    write(f"{r}/c.txt", "side\nside two\n")
+    write(f"{r}/side.txt", "new on the side\nhit\n")
+    git(r, "mv", "moved.txt", "renamed.txt")
+    git(r, "rm", "-q", "gone.txt")
+    write(f"{r}/crlf.txt", "one\r\nTWO\r\nthree\r\n")
+    write(f"{r}/img.bin", b"\x00\x01\x02\x03")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "side")
+    for b in ("x", "y"):
+        git(r, "checkout", "-qb", b, "main")
+        write(f"{r}/{b}.txt", f"{b}\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", b)
+    git(r, "checkout", "-q", "main")
+    write(f"{r}/a.txt", nums(1, 30).replace("\n27\n", "\ntwenty-seven\n"))
+    write(f"{r}/c.txt", "main\n")
+    git(r, "commit", "-qam", "main")
+    git(r, "merge", "-q", "--no-ff", "clean", "-m", "merge clean")
+    subprocess.run(["git", "merge", "side", "-m", "merge side"], cwd=r, env=ENV, capture_output=True)
+    write(f"{r}/c.txt", "main\nside two\nresolved by hand\n")
+    write(f"{r}/keep.txt", "keep\nchanged while resolving\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "merge side, resolved")
+    git(r, "merge", "-q", "--no-ff", "x", "y", "-m", "octopus")
+    git(r, "checkout", "-qb", "z", "main~3")
+    write(f"{r}/z.txt", "z\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "z")
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "-s", "ours", "z", "-m", "ours")
+    write(f"{r}/a.txt", nums(1, 30).replace("\n3\n", "\nTHREE\n").replace("\n20\n", "\ntwenty\n").replace("\n27\n", "\nlater\n"))
+    write(f"{r}/fresh.txt", "fresh\n")
+    revs = ["HEAD", "HEAD~1", "HEAD~2", "HEAD~3", "HEAD~4", "HEAD~5", "HEAD~6", "HEAD~2^2", "HEAD~1^3", "HEAD^2", "side", "z"]
+    return r, revs
+
+
 # ---------------------------------------------------------------- comparing
 
 
@@ -336,21 +411,32 @@ def allow_marks(o, n, note):
     return taken
 
 
-def strip_allowed(old_out, new_out, note):
+def strip_allowed(old_out, new_out, note, args=None):
     """The new answer with the allowed newer fields taken out (or mapped back),
     as bytes again, only where the old answer hasn't them: an old rift that
     has them already must answer exactly the same. Returns (old, new) ready
-    to compare."""
+    to compare, and whether the new answer's exit code is to be the old one's
+    (a merge's file the old rift didn't list: it refused, the new one
+    answers). ARGS, for a read: the command, so a read of a merge can be
+    checked against git (allow_merge)."""
     try:
         o = json.loads(old_out)
         n = json.loads(new_out)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return old_out, new_out
+        return old_out, new_out, False
     changed = False
+    old_exit = False
     if old_out != new_out:
         taken = allow_marks(o, n, note)
         if taken:
             allowed_used["marks"] += taken
+            changed = True
+        merged = allow_merge(o, n, args)
+        if merged:
+            n, said = merged
+            old_exit = n == o
+            allowed_used["merge"] += 1
+            print(f"MERGE {note}: {said}")
             changed = True
 
     def fix_error(e, was):
@@ -366,7 +452,7 @@ def strip_allowed(old_out, new_out, note):
 
     if isinstance(n, dict) and isinstance(o, dict) and note.startswith("grep") and o.get("code") == "git_failed" and n.get("code") == "no_commit":
         allowed_used["grep.no_commit"] += 1
-        return old_out, old_out
+        return old_out, old_out, False
     if isinstance(n, dict):
         was = o if isinstance(o, dict) else {}
         old_roots = was.get("roots") if isinstance(was.get("roots"), list) else []
@@ -377,6 +463,8 @@ def strip_allowed(old_out, new_out, note):
                 if isinstance(c, dict) and "parent" in c and not (isinstance(then_c, dict) and "parent" in then_c):
                     del c["parent"]
                     allowed_used["commit.parent"] += 1
+                    changed = True
+                if take_parents(c, then_c, root.get("root")):
                     changed = True
                 fix_error(root.get("error"), then.get("error"))
                 then_files = then.get("files") if isinstance(then.get("files"), list) else []
@@ -397,12 +485,12 @@ def strip_allowed(old_out, new_out, note):
             allowed_used["help"] += 1
             changed = True
     if not changed:
-        return old_out, new_out
+        return old_out, new_out, False
     dumps = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False).encode()
-    return dumps(o), dumps(n)
+    return dumps(o), dumps(n), old_exit
 
 
-def same(what, old_out, new_out, old_rc, new_rc, bin_roots=(None, None)):
+def same(what, old_out, new_out, old_rc, new_rc, bin_roots=(None, None), args=None):
     global compared
     compared += 1
     o = normalize(old_out, bin_roots[0])
@@ -411,7 +499,9 @@ def same(what, old_out, new_out, old_rc, new_rc, bin_roots=(None, None)):
         # The usage text names what's new; both still end with the JSON.
         allowed_used["help"] += 1
         n = o
-    o, n = strip_allowed(o, n, what)
+    o, n, old_exit = strip_allowed(o, n, what, args)
+    if old_exit and o == n:
+        new_rc = old_rc
     if o != n or old_rc != new_rc:
         differences.append((what, old_rc, new_rc, o, n))
         print(f"DIFF  {what}")
@@ -428,6 +518,211 @@ def show_diff(o, n):
     import difflib
     for line in list(difflib.unified_diff([str(x) for x in oj], [str(x) for x in nj], "old", "new", lineterm="", n=1))[:40]:
         print(f"      {line}")
+
+
+# ---------------------------------------------------------------- merges
+
+# How rift reads one file's diff (scan.rs file_diff_args), but as git diff of
+# a merge's first parent and the merge: what a merge is shown as.
+SHOW_FLAGS = ["--inter-hunk-context=0", "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def opt(args, name, default=None):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else default
+
+
+def merge_of(args):
+    """For a read of one commit (--source show, one --root) that is a merge:
+    (the repository's top, the merge's id, its first parent's id, how many
+    parents it has); else None."""
+    if not args or args[0] not in ("scan", "diff", "grep") or opt(args, "--source") != "show":
+        return None
+    roots = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--root"]
+    if len(roots) != 1:
+        return None
+    ids = git(roots[0], "rev-list", "--parents", "-n", "1", opt(args, "--rev", "HEAD"), check=False).split()
+    if len(ids) < 3:
+        return None
+    top = git(roots[0], "rev-parse", "--show-toplevel").strip()
+    return top, ids[0], ids[1], len(ids) - 1
+
+
+def first_parent_files(top, rev, parent):
+    """A commit's files against PARENT as rift lists a commit's files, from
+    git's own diff of the two (git diff, not git show)."""
+    stats = {}
+    fields = git(top, "diff", "-M", "--numstat", "-z", parent, rev).split("\0")
+    i = 0
+    while i < len(fields):
+        f = fields[i]
+        i += 1
+        if not f:
+            continue
+        add, dele, path = f.split("\t", 2)
+        if not path:
+            path = fields[i + 1]
+            i += 2
+        stats[path] = (0 if add == "-" else int(add), 0 if dele == "-" else int(dele), add == "-")
+    files = []
+    fields = git(top, "diff", "-M", "--name-status", "-z", parent, rev).split("\0")
+    i = 0
+    while i < len(fields):
+        code = fields[i]
+        i += 1
+        if not code:
+            continue
+        if code[0] in "RC":
+            old, path = fields[i], fields[i + 1]
+            i += 2
+        else:
+            old, path = None, fields[i]
+            i += 1
+        add, dele, binary = stats.get(path, (0, 0, False))
+        files.append({"path": path, "old_path": old, "status": {"C": "A", "T": "M"}.get(code[0], code[0]), "add": add, "del": dele,
+                      "binary": binary, "untracked": False, "conflict": False, "staged": False, "todo": False,
+                      "changed": None, "reviewed": None, "index": None})
+    return sorted(files, key=lambda f: f["path"])
+
+
+def first_parent_patch(top, rev, parent, path, old, context):
+    paths = [f":(literal){path}"] + ([f":(literal){old}"] if old else [])
+    return git(top, "diff", f"-U{context}", *SHOW_FLAGS, parent, rev, "--", *paths, binary=True).decode("utf-8", "replace")
+
+
+def patch_by_file(diff):
+    """A whole diff's hunks by file (the new path, or the old one for a file
+    it deletes), each line (kind, old number, new number, text)."""
+    out, path, old_path = {}, None, None
+    lines = diff.split(b"\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.startswith(b"diff --git "):
+            path = old_path = None
+        elif line.startswith(b"--- "):
+            old_path = None if line[4:] == b"/dev/null" else line[6:].decode()
+        elif line.startswith(b"+++ "):
+            path = old_path if line[4:] == b"/dev/null" else line[6:].decode()
+        elif line.startswith(b"@@") and path:
+            m = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            ro, rn = int(m[2]) if m[2] is not None else 1, int(m[4]) if m[4] is not None else 1
+            o, n = int(m[1]) + (ro == 0), int(m[3]) + (rn == 0)
+            while (ro or rn) and i < len(lines):
+                kind, text = lines[i][:1], lines[i][1:].removesuffix(b"\r").decode("utf-8", "replace")
+                i += 1
+                if kind == b"-":
+                    out.setdefault(path, []).append(("-", o, None, text))
+                    o, ro = o + 1, ro - 1
+                elif kind == b"+":
+                    out.setdefault(path, []).append(("+", None, n, text))
+                    n, rn = n + 1, rn - 1
+                elif kind == b" ":
+                    out.setdefault(path, []).append((" ", o, n, text))
+                    o, n, ro, rn = o + 1, n + 1, ro - 1, rn - 1
+    return out
+
+
+def first_parent_grep(top, rev, parent, args):
+    """What rift grep must find in a merge: the lines its first-parent diff
+    adds (with --all every line it shows, each with its side) that have the
+    text, smart case, by path and line."""
+    text = opt(args, "--find", "")
+    every = "--all" in args
+    context = f"-U{opt(args, '--context', '3')}" if every else "-U0"
+    diff = git(top, "diff", "--no-color", "--no-ext-diff", "--no-textconv", context, "--inter-hunk-context=0",
+               "--src-prefix=a/", "--dst-prefix=b/", "-M", parent, rev, binary=True)
+    exact = any(c.isupper() for c in text)
+    has = (lambda line: text in line) if exact else (lambda line: text.lower() in line.lower())
+    found = []
+    for path, lines in patch_by_file(diff).items():
+        for kind, o, n, line in lines:
+            if (every or kind == "+") and has(line):
+                found.append((path, o if kind == "-" else n, kind, line))
+    rank = {"-": 0, "+": 1, " ": 2}
+    found.sort(key=lambda x: (x[0], x[1], rank[x[2]], x[3]))
+    places = []
+    root = os.path.realpath(opt(args, "--root"))
+    for path, n, kind, line in found[:1000]:
+        p = {"root": root, "top": os.path.realpath(top), "file": path, "lines": [n, n], "note": line.strip()[:200]}
+        if every:
+            p["side"] = kind
+        places.append(p)
+    return places, len(found) > 1000
+
+
+def allow_merge(o, n, args):
+    """A read of a merge (merge_of): the new rift reads it against its first
+    parent, the old one took git's combined diff (no hunks, and only the
+    files that differ from every parent). The new answer must be git's own
+    diff of the first parent and the merge: then what it says about the
+    merge's files, hunks and finds is taken back to the old answer's, so
+    anything else that differs still shows. Returns (new answer, a line
+    saying what was allowed) or None."""
+    m = merge_of(args)
+    if m is None or not isinstance(n, dict):
+        return None
+    top, rev, parent, count = m
+    if n.get("kind") == "scan":
+        roots, was = n.get("roots") or [], (o.get("roots") or []) if isinstance(o, dict) else []
+        if len(roots) != 1 or len(was) != 1 or not isinstance(roots[0], dict) or not isinstance(was[0], dict):
+            return None
+        want = first_parent_files(top, rev, parent)
+        if roots[0].get("files") != want:
+            return None
+        if roots[0].get("add") != sum(f["add"] for f in want) or roots[0].get("del") != sum(f["del"] for f in want):
+            return None
+        if all(roots[0].get(k) == was[0].get(k) for k in ("files", "add", "del")):
+            return None
+        said = f"{count} parents, files {[f['path'] for f in was[0].get('files') or []]} (old) | {[f['path'] for f in want]} (new)"
+        for k in ("files", "add", "del"):
+            roots[0][k] = was[0].get(k)
+        return n, said
+    if n.get("kind") == "diff":
+        f = n.get("file") or {}
+        want_file = next((x for x in first_parent_files(top, rev, parent) if x["path"] == opt(args, "--path")), None)
+        if f != want_file:
+            return None
+        patch = first_parent_patch(top, rev, parent, f["path"], f.get("old_path"), opt(args, "--context", "3"))
+        lines = [(l["kind"], l["old"], l["new"], l["text"]) for h in n.get("hunks") or [] for l in h["lines"] if l["kind"] != "\\"]
+        if n.get("patch") != patch or lines != patch_by_file(patch.encode()).get(f["path"], []):
+            return None
+        heads = [l.removesuffix("\r") for l in patch.split("\n") if l.startswith("@@")]
+        if [h["header"] for h in n.get("hunks") or []] != heads or (heads and n.get("binary")):
+            return None
+        said = f"{count} parents, {f['path']}: {len(heads)} hunks, +{f['add']} -{f['del']} (new); old: " + (
+            f"{len((o or {}).get('hunks') or [])} hunks" if isinstance(o, dict) and o.get("kind") == "diff" else (o or {}).get("message", "?"))
+        if isinstance(o, dict) and o.get("kind") == "error":
+            return json.loads(json.dumps(o)), said
+        keys = ("file", "patch", "hunks", "binary", "truncated")
+        if isinstance(o, dict) and all(n.get(k) == o.get(k) for k in keys):
+            return None
+        for k in keys:
+            n[k] = (o or {}).get(k)
+        return n, said
+    if n.get("kind") == "places":
+        places, more = first_parent_grep(top, rev, parent, args)
+        if n.get("places") != places or n.get("more") != more:
+            return None
+        if isinstance(o, dict) and (o.get("places"), o.get("more")) == (places, more):
+            return None
+        said = f"{count} parents, grep {opt(args, '--find')!r}{' --all' if '--all' in args else ''}: {len((o or {}).get('places') or [])} (old) | {len(places)} (new)"
+        n["places"], n["more"] = (o or {}).get("places"), (o or {}).get("more")
+        return n, said
+    return None
+
+
+def take_parents(c, then, root):
+    """The commit's `parents` taken out of the new answer when the old one
+    hasn't it, if it is what git says: how many parents the commit has."""
+    if not isinstance(c, dict) or "parents" not in c or (isinstance(then, dict) and "parents" in then):
+        return False
+    ids = git(root, "rev-list", "--parents", "-n", "1", c.get("id") or "HEAD", check=False).split() if root else []
+    if not ids or ids[0] != c.get("id") or c["parents"] != len(ids) - 1:
+        return False
+    del c["parents"]
+    allowed_used["commit.parents"] += 1
+    return True
 
 
 def take_index(f, then):
@@ -513,7 +808,7 @@ def check_index(what, args, out):
 def read_cmds(old, new, what, args):
     orc, oout = run(old, args)
     nrc, nout = run(new, args)
-    same(f"{what}: rift {' '.join(args)}", oout, nout, orc, nrc)
+    same(f"{what}: rift {' '.join(args)}", oout, nout, orc, nrc, args=args)
     if args[0] in ("scan", "diff") and nrc == 0:
         check_index(f"{what}: rift {' '.join(args)}", args, nout)
     return oout
@@ -788,6 +1083,12 @@ PICK_REPOS = [
     # The new last line has none.
     ("open-end-new", b"1\n2\n3\n4\n", None, b"1\n2\n30\n40", {}),
     ("crlf", b"a\r\nb\r\nc\r\nd\r\n", None, b"a\r\nB\r\nC\r\nd\r\n", {}),
+    # A mix of endings git doesn't convert, changed next to each kind, and
+    # lines taken out at the top, in the middle and at the end: every line
+    # put back is the index's own bytes, on both rifts.
+    ("mixed", b"a\r\nb\nc\r\nd\ne\r\nf\n", None, b"a\r\nB\r\nc\r\nD\ne\r\nF\r\n", {}),
+    ("mixed-gone", b"a\r\nb\nc\r\nd\ne\r\n", None, b"a\r\nc\r\ne\r\n", {}),
+    ("crlf-gone", b"a\r\nb\r\nc\r\nd\r\ne\r\n", None, b"b\r\nc\r\nE\r\n", {}),
     # 10's change staged, 11 and 12's not: the diffs stage and unstage work on
     # aren't the one the panel shows.
     ("partly-staged", nums("1-20"), nums("1-9 100 11-20"), nums("1-9 100 110 120 13-20"), {}),
@@ -1028,6 +1329,7 @@ def main():
         history, wt = make_history(tmp)
         plain = make_plain(tmp)
         big = make_grep_big(tmp)
+        merges, merge_revs = make_merges(tmp)
         link = os.path.join(tmp, "via-link")
         os.symlink(api, link)
         sub = os.path.join(history, "sub", "deep")
@@ -1036,7 +1338,7 @@ def main():
         sources = [[], ["--source", "todo"], ["--source", "show"], ["--source", "show", "--rev", "HEAD~1"],
                    ["--source", "show", "--rev", "HEAD~9"], ["--source", "show", "--rev", "nosuchrev"]]
         repos = {"api": api, "initial": initial, "conflict": conflict, "history": history, "worktree": wt,
-                 "plain": plain, "sub": sub, "link": link + "/", "big": big}
+                 "plain": plain, "sub": sub, "link": link + "/", "big": big, "merges": merges}
 
         # scan: every repo, every source, and all at once.
         for name, r in repos.items():
@@ -1064,6 +1366,27 @@ def main():
         read_cmds(old, new, "diff without a path", ["diff", "--root", api])
         read_cmds(old, new, "diff in a plain folder", ["diff", "--root", plain, "--path", "a.txt"])
         read_cmds(old, new, "diff bad source", ["diff", "--root", api, "--path", "notes.md", "--source", "sideways"])
+
+        # Merges, and the commits around them: each commit's scan, the diff of
+        # every file its first parent and it differ in (and of the files the
+        # old rift listed), and grep.
+        for rev in merge_revs:
+            src = ["--source", "show", "--rev", rev]
+            read_cmds(old, new, "merges", ["scan", "--root", merges, *src])
+            listed = set()
+            for b in (old, new):
+                try:
+                    listed |= {f["path"] for f in json.loads(run(b, ["scan", "--root", merges, *src])[1])["roots"][0]["files"]}
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    pass
+            for p in sorted(listed) + ["keep.txt", "nope.txt"]:
+                read_cmds(old, new, "merges", ["diff", "--root", merges, "--path", p, *src])
+                read_cmds(old, new, "merges", ["diff", "--root", merges, "--path", p, "--no-syntax", "--context", "0", *src])
+                read_cmds(old, new, "merges", ["diff", "--root", merges, "--path", p, "--context", "9", "--no-words", *src])
+            for word in ["e", "THREE", "hit", "x"]:
+                read_cmds(old, new, "grep merges", ["grep", "--root", merges, "--find", word, *src])
+                read_cmds(old, new, "grep merges", ["grep", "--root", merges, "--find", word, "--all", *src])
+            read_cmds(old, new, "grep merges", ["grep", "--root", merges, "--find", "t", "--all", "--context", "1", *src])
 
         # show: every file, some ranges.
         for name, r in {"api": api, "plain": plain, "sub": sub, "history": history}.items():
