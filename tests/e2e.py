@@ -1847,6 +1847,12 @@ try:
         # a line put back follows the file's LF.
         r = converted_repo("ends-autocrlf-lf", {"core.autocrlf": "true"}, None, lf, b"a\nB\nc\nD\ne\n")
         thrown(r, ["--lines", "-2,+2"], b"a\nb\nc\nD\ne\n")
+        # A last line with no newline, in git and on the disk: back last, it
+        # still has none (and no CR); back before it, a line gets its CR LF.
+        r = converted_repo("ends-autocrlf-open", {"core.autocrlf": "true"}, None, b"a\nb\nc", b"a\r\nB\r\nC")
+        assert on_disk(r) == b"a\r\nB\r\nC" and cached(r, "f.txt") == b"a\nb\nc"
+        thrown(r, ["--lines", "-3,+3"], b"a\r\nB\r\nc")
+        thrown(r, ["--lines", "-2,+2"], b"a\r\nb\r\nC")
         # A CR LF file git doesn't convert: the index's lines have their CR.
         r = converted_repo("ends-crlf", {}, None, crlf, b"a\r\nB\r\nc\r\nD\r\ne\r\n")
         assert cached(r, "f.txt") == crlf
@@ -2559,7 +2565,7 @@ try:
         # (it only counts with GIT_DIR) and GIT_CONFIG (git config's own).
         probes = [["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], ["status", "--porcelain=v2", "--branch"],
                   ["ls-files", "-s"], ["show", "-s", "--format=%H %s | %P", "HEAD~1"], ["cat-file", "-t", other_head]]
-        plain_git = lambda env, args: subprocess.run(["git", *args], cwd=clean, env=env, capture_output=True, text=True)
+        plain_git = lambda env, args: subprocess.run(["git", "--no-optional-locks", *args], cwd=clean, env=env, capture_output=True, text=True)
         effective = set()
         for name, value in values(other).items():
             env = {**ENV, name: value}
