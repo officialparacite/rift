@@ -1774,6 +1774,103 @@ try:
 
     ok("line picks inside a change at a file's end with no newline, and in a CRLF file, keep their places and endings", check_picks_at_the_ends)
 
+    # Lines thrown away come back with the line ending the file uses around
+    # them: git converts some files' line ends (core.autocrlf, an eol
+    # attribute), so git's diff and index have LF where the file has CR LF.
+    # A file git doesn't convert gets the index's own bytes back, whatever
+    # mix of endings it has.
+    def converted_repo(name, config, attributes, head, now):
+        """f.txt committed from HEAD's bytes with CONFIG set (and a
+        .gitattributes), checked out again so the file is as git writes
+        it, then NOW written over it."""
+        r = review_repo(name)
+        for key, value in config.items():
+            git(r, "config", key, value)
+        if attributes:
+            write(f"{r}/.gitattributes", attributes)
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(head)
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        os.remove(f"{r}/f.txt")
+        git(r, "checkout", "--", "f.txt")
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(now)
+        return r
+
+    def thrown(r, args, file_after):
+        """rift discard ARGS on f.txt: the file's bytes after it, the index
+        untouched, git warning of no line ending it would change that it
+        didn't warn of before, then the undo puts the file back exactly."""
+        warns = lambda: "will be replaced" in subprocess.run(["git", "diff", "--no-color"], cwd=r, env=ENV, capture_output=True, text=True).stderr
+        before = (on_disk(r), cached(r, "f.txt"), warns())
+        out = rift("discard", "--root", r, "--path", "f.txt", *args)
+        assert out["files"] == ["f.txt"] and out["undo"], out
+        assert (on_disk(r), cached(r, "f.txt")) == (file_after, before[1]), f"discard {' '.join(args)}: {on_disk(r)!r}"
+        assert warns() == before[2], f"discard {' '.join(args)}: git's warning {'went' if before[2] else 'came'}"
+        left = git(r, "diff", "--no-color")
+        done = rift("undo", "--root", r, "--undo", out["undo"])
+        assert done["files"] == ["f.txt"], done
+        assert (on_disk(r), cached(r, "f.txt")) == before[:2], f"the undo of discard {' '.join(args)}: {on_disk(r)!r}"
+        return left
+
+    def check_line_ends_put_back():
+        lf = b"a\nb\nc\nd\ne\n"
+        crlf = b"a\r\nb\r\nc\r\nd\r\ne\r\n"
+        for name, config, attributes in (("autocrlf", {"core.autocrlf": "true"}, None),
+                                         ("eol-attr", {}, "f.txt text eol=crlf\n"),
+                                         ("autocrlf-attr", {"core.autocrlf": "true"}, "* text=auto\n")):
+            r = converted_repo(f"ends-{name}", config, attributes, lf, b"a\r\nB\r\nc\r\nD\r\ne\r\n")
+            assert cached(r, "f.txt") == lf and git(r, "diff", "-U0", "--no-color").count("\n@@") == 2, (name, cached(r, "f.txt"))
+            # A pair, a half alone, the other change, two lines at once.
+            left = thrown(r, ["--lines", "-2,+2"], b"a\r\nb\r\nc\r\nD\r\ne\r\n")
+            assert "-b" not in left and "+D" in left, (name, left)
+            thrown(r, ["--lines", "-2"], b"a\r\nB\r\nb\r\nc\r\nD\r\ne\r\n")
+            thrown(r, ["--lines", "-4,+4"], b"a\r\nB\r\nc\r\nd\r\ne\r\n")
+            thrown(r, ["--lines", "-2,-4"], b"a\r\nB\r\nb\r\nc\r\nD\r\nd\r\ne\r\n")
+            # As todo numbers them, too.
+            thrown(r, ["--lines", "-4,+4", "--source", "todo"], b"a\r\nB\r\nc\r\nd\r\ne\r\n")
+            # Staging lines is right as it was: the index keeps git's LF.
+            pick(r, ["stage", "--lines", "-2,+2"], b"a\r\nB\r\nc\r\nD\r\ne\r\n", b"a\nB\nc\nd\ne\n")
+            # Deleted lines: at the top (the line after says), in the middle
+            # (the line above), and the last line had its newline taken.
+            with open(f"{r}/f.txt", "wb") as fh:
+                fh.write(b"b\r\nc\r\nE\r\n")
+            thrown(r, ["--lines", "-1"], b"a\r\nb\r\nc\r\nE\r\n")
+            thrown(r, ["--lines", "-4"], b"b\r\nc\r\nE\r\nd\r\n")
+            with open(f"{r}/f.txt", "wb") as fh:
+                fh.write(b"a\r\nB\r\nc")
+            thrown(r, ["--lines", "-4:5"], b"a\r\nB\r\nc\r\nd\r\ne\r\n")
+            thrown(r, ["--lines", "-2,+2,-5"], b"a\r\nb\r\nc\r\ne\r\n")
+        # The person's file written with LF alone where git would write CR LF:
+        # a line put back follows the file's LF.
+        r = converted_repo("ends-autocrlf-lf", {"core.autocrlf": "true"}, None, lf, b"a\nB\nc\nD\ne\n")
+        thrown(r, ["--lines", "-2,+2"], b"a\nb\nc\nD\ne\n")
+        # A CR LF file git doesn't convert: the index's lines have their CR.
+        r = converted_repo("ends-crlf", {}, None, crlf, b"a\r\nB\r\nc\r\nD\r\ne\r\n")
+        assert cached(r, "f.txt") == crlf
+        thrown(r, ["--lines", "-2,+2"], b"a\r\nb\r\nc\r\nD\r\ne\r\n")
+        thrown(r, ["--lines", "-4"], b"a\r\nB\r\nc\r\nD\r\nd\r\ne\r\n")
+        # A mix of endings on purpose (no conversion): each line back exactly
+        # as the index has it, LF between CR LF lines and CR LF between LF.
+        mixed = b"a\r\nb\nc\r\nd\ne\r\n"
+        r = converted_repo("ends-mixed", {}, None, mixed, b"a\r\nB\r\nc\r\nD\ne\r\n")
+        assert cached(r, "f.txt") == mixed
+        thrown(r, ["--lines", "-2,+2"], b"a\r\nb\nc\r\nD\ne\r\n")
+        thrown(r, ["--lines", "-4,+4"], b"a\r\nB\r\nc\r\nd\ne\r\n")
+        thrown(r, ["--lines", "-2"], b"a\r\nB\r\nb\nc\r\nD\ne\r\n")
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(b"a\r\nc\r\nd\nE\r\n")
+        thrown(r, ["--lines", "-2"], b"a\r\nb\nc\r\nd\nE\r\n")
+        # The same mix under core.autocrlf: git keeps a file that has CR LF in
+        # the index as it is, so it's still the index's own bytes.
+        git(r, "config", "core.autocrlf", "true")
+        with open(f"{r}/f.txt", "wb") as fh:
+            fh.write(b"a\r\nB\r\nc\r\nD\ne\r\n")
+        thrown(r, ["--lines", "-2,+2"], b"a\r\nb\nc\r\nD\ne\r\n")
+
+    ok("discard --lines puts lines back with the file's own line ending: CR LF where git converts the file (core.autocrlf, an eol attribute), the index's bytes where it doesn't (a CR LF file, a mix on purpose); git sees no ending changed, and undo puts each back", check_line_ends_put_back)
+
     def check_grep():
         r = review_repo("grep")
         write(f"{r}/app.ts", "const a = 1; // TODO old, already committed\n")

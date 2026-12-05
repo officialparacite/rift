@@ -514,18 +514,45 @@ pub fn forward(old: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
 /// The new side with the CHOSEN changes taken back out: what unstaging those
 /// lines leaves in the index (NEW the index, HUNKS the last commit against
 /// it), or what throwing them away leaves in the file (NEW the file, HUNKS the
-/// index against it). Inside a change a picked removed line comes back at the
-/// added line beside it (`paired`): in its place when that one is picked too,
-/// right after it when it stays.
+/// index against it; `put_back` writes those lines as the file writes its
+/// own). Inside a change a picked removed line comes back at the added line
+/// beside it (`paired`): in its place when that one is picked too, right
+/// after it when it stays.
 pub fn revert(new: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
     let (base, ends) = lines_of(new);
     let total = base.len() as u32;
     let line = |n: u32| -> (Vec<u8>, bool) { (base[(n - 1) as usize].clone(), n < total || ends) };
-    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
+    let out = walk(total, hunks, chosen)
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Own { n, kept: true, .. } => Some(line(n)),
+            Step::Own { .. } => None,
+            Step::Put(hi, li) => {
+                let l = &hunks[hi].lines[li];
+                Some((l.text.clone(), !l.last))
+            }
+        })
+        .collect();
+    join(out)
+}
+
+/// What `revert` does at each line it passes, in order.
+enum Step {
+    /// Line N of the new side, kept or taken out (a picked added line); AT is
+    /// its place in the hunks when they have it (one of their added or
+    /// unchanged lines), whose text is git's.
+    Own { n: u32, kept: bool, at: Option<(usize, usize)> },
+    /// A removed line of the hunks put back: (hunk, line).
+    Put(usize, usize),
+}
+
+/// `revert`'s walk of a new side of TOTAL lines.
+fn walk(total: u32, hunks: &[Raw], chosen: &Chosen) -> Vec<Step> {
+    let mut out = Vec::new();
     let mut at = 1u32;
     for (hi, h) in hunks.iter().enumerate() {
         while at < h.new_start && at <= total {
-            out.push(line(at));
+            out.push(Step::Own { n: at, kept: true, at: None });
             at += 1;
         }
         for li in paired(&h.lines, false) {
@@ -533,24 +560,95 @@ pub fn revert(new: &[u8], hunks: &[Raw], chosen: &Chosen) -> Vec<u8> {
             let picked = chosen.contains(&(hi, li));
             match l.kind {
                 b' ' => {
-                    out.push(line(at));
+                    out.push(Step::Own { n: at, kept: true, at: Some((hi, li)) });
                     at += 1;
                 }
                 b'+' => {
-                    if !picked {
-                        out.push(line(at));
-                    }
+                    out.push(Step::Own { n: at, kept: !picked, at: Some((hi, li)) });
                     at += 1;
                 }
-                b'-' if picked => out.push((l.text.clone(), !l.last)),
+                b'-' if picked => out.push(Step::Put(hi, li)),
                 _ => {}
             }
         }
     }
     while at <= total {
-        out.push(line(at));
+        out.push(Step::Own { n: at, kept: true, at: None });
         at += 1;
     }
+    out
+}
+
+/// What throwing the CHOSEN lines of FILE away leaves in it (HUNKS the index
+/// against it): `revert`, with each line put back written with the line
+/// ending the file uses where it goes.
+///
+/// git converts some files' line ends (core.autocrlf, a `text`/`eol`
+/// attribute): their lines end in CR LF on the disk and in LF in git, and
+/// git's diff and index have no CR, so a line put back from them would end
+/// in LF among the file's CR LF (git shows no change, but warns). Such a line
+/// gets a CR when the nearest line of the file that stays, before it (after
+/// it, at the top), is git's own text of that line with a CR before its
+/// newline: a CR git adds. (A line whose own text ends in a CR gets no second
+/// one, as git's checkout adds a CR only where an LF has none.) Otherwise it
+/// is written as the index has it, byte for byte: a file whose mix of endings
+/// is in git keeps its mix, and a file git writes as it is keeps what it has.
+/// The file's last line, with no newline, gets one when lines are put back
+/// below it: that ending follows the same rule. INDEX is the index's text,
+/// git's text of the lines the hunks don't have (None when FILE has no CR:
+/// then nothing gets one).
+pub fn put_back(file: &[u8], hunks: &[Raw], chosen: &Chosen, index: Option<&[u8]>) -> Vec<u8> {
+    let (base, ends) = lines_of(file);
+    let total = base.len() as u32;
+    let steps = walk(total, hunks, chosen);
+    let index_lines = index.map(|t| lines_of(t).0).unwrap_or_default();
+    let has_nl = |n: u32| n < total || ends;
+    // Whether line N of the file ends in a CR git adds.
+    let git_cr = |n: u32, at: Option<(usize, usize)>| -> bool {
+        let Some(mine) = base.get((n as usize).wrapping_sub(1)) else { return false };
+        if !has_nl(n) || !mine.ends_with(b"\r") {
+            return false;
+        }
+        let theirs = match at {
+            Some((hi, li)) => Some(hunks[hi].lines[li].text.as_slice()),
+            None => index_lines.get((new_to_old(hunks, n) as usize).wrapping_sub(1)).map(Vec::as_slice),
+        };
+        theirs.is_some_and(|t| mine[..mine.len() - 1] == *t)
+    };
+    // The lines of the file that stay and end with a newline, and whether
+    // git adds their CR, in walk order.
+    let own: Vec<(usize, bool)> = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match *s {
+            Step::Own { n, kept: true, at } if has_nl(n) => Some((i, git_cr(n, at))),
+            _ => None,
+        })
+        .collect();
+    let near = |i: usize| own.iter().rev().find(|(j, _)| *j < i).or_else(|| own.iter().find(|(j, _)| *j > i)).is_some_and(|&(_, cr)| cr);
+    let mut out: Vec<(Vec<u8>, bool, bool)> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        match *step {
+            Step::Own { n, kept: true, .. } => out.push((base[(n - 1) as usize].clone(), has_nl(n), !has_nl(n) && near(i))),
+            Step::Own { .. } => {}
+            Step::Put(hi, li) => {
+                let l = &hunks[hi].lines[li];
+                out.push((l.text.clone(), !l.last, near(i)));
+            }
+        }
+    }
+    // A line ends with a newline in the middle, and at the end when it had one.
+    let rows = out.len();
+    let out = out
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut text, nl, cr))| {
+            if cr && (i + 1 < rows || nl) && !text.ends_with(b"\r") {
+                text.push(b'\r');
+            }
+            (text, nl)
+        })
+        .collect();
     join(out)
 }
 
@@ -1184,7 +1282,11 @@ pub fn discard(repo: &Repo, files: &[File], picks: Option<&[Pick]>, source: &Sou
                     return Err(Error::new(Code::BadArgs, format!("{} has no lines to throw away one by one", f.path))
                         .help("throw it away whole: no --lines"));
                 }
-                put(&full, Some(&Held { bytes: revert(&now.bytes, &b, &chosen), ..now }))?;
+                // The index's text, for the endings of the lines put back
+                // (`put_back`), only when there is a CR to follow.
+                let puts = chosen.iter().any(|&(hi, li)| b[hi].lines[li].kind == b'-');
+                let index = if puts && now.bytes.contains(&b'\r') { Some(index_text(repo, &f.path)?) } else { None };
+                put(&full, Some(&Held { bytes: put_back(&now.bytes, &b, &chosen, index.as_deref()), ..now }))?;
             }
         }
     }
@@ -1586,6 +1688,107 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         assert_eq!(revert(&new, &h, &at(&h, "-3,+3")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
         assert_eq!(forward(&old, &h, &at(&h, "+2")), b"a\r\nb\r\nB\r\nc\r\nd\r\n".to_vec());
         assert_eq!(forward(&old, &h, &at(&h, "-2,+2")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
+    }
+
+    // git converts this file's line ends (core.autocrlf, an eol attribute):
+    // a b c d in the index (and in git's diff), CR LF on the disk, 2 and 4
+    // changed there.
+    const CONVERTED: &str = "@@ -2 +2 @@\n-b\n+B\n@@ -4 +4 @@\n-d\n+D\n";
+
+    #[test]
+    fn a_line_put_back_ends_as_the_file_ends_its_lines_when_git_converts_them() {
+        let h = hunk_of(CONVERTED);
+        let (index, file) = (b"a\nb\nc\nd\n".to_vec(), b"a\r\nB\r\nc\r\nD\r\n".to_vec());
+        let back = |spec: &str| put_back(&file, &h, &at(&h, spec), Some(&index));
+        // A pair, a half alone (after the line that stays), the other change.
+        assert_eq!(back("-2,+2"), b"a\r\nb\r\nc\r\nD\r\n".to_vec());
+        assert_eq!(back("-2"), b"a\r\nB\r\nb\r\nc\r\nD\r\n".to_vec());
+        assert_eq!(back("-4,+4"), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
+        assert_eq!(back("-2,-4"), b"a\r\nB\r\nb\r\nc\r\nD\r\nd\r\n".to_vec());
+        // Only added lines thrown away: nothing is put back.
+        assert_eq!(back("+2"), b"a\r\nc\r\nD\r\n".to_vec());
+        // As git's own text has it, the line would end in LF among CR LF.
+        assert_eq!(revert(&file, &h, &at(&h, "-2,+2")), b"a\r\nb\nc\r\nD\r\n".to_vec());
+        // An eol=crlf file whose added line the person wrote with LF alone:
+        // the unchanged line above still says git adds the CR.
+        let lf = b"a\r\nB\nc\r\nD\r\n".to_vec();
+        assert_eq!(put_back(&lf, &h, &at(&h, "-2,+2"), Some(&index)), b"a\r\nb\r\nc\r\nD\r\n".to_vec());
+        // The line above decides, not the one below: a CR LF line above and
+        // the person's LF line below, or the other way round.
+        let h1 = hunk_of("@@ -2 +2 @@\n-b\n+B\n");
+        assert_eq!(put_back(b"a\r\nB\nc\n", &h1, &at(&h1, "-2,+2"), Some(b"a\nb\nc\n")), b"a\r\nb\r\nc\n".to_vec());
+        assert_eq!(put_back(b"a\nB\nc\r\n", &h1, &at(&h1, "-2,+2"), Some(b"a\nb\nc\n")), b"a\nb\nc\r\n".to_vec());
+        // A line whose own text in git ends in CR gets no second one, as git's
+        // checkout adds a CR only where an LF has none.
+        let h2 = hunk_of("@@ -2 +2 @@\n-b\r\n+B\n");
+        assert_eq!(put_back(b"a\r\nB\r\nc\r\n", &h2, &at(&h2, "-2,+2"), Some(b"a\nb\r\nc\n")), b"a\r\nb\r\nc\r\n".to_vec());
+        // git writes the file with LF: a line put back has LF too.
+        let plain = b"a\nB\nc\nD\n".to_vec();
+        assert_eq!(put_back(&plain, &h, &at(&h, "-2,+2"), None), b"a\nb\nc\nD\n".to_vec());
+    }
+
+    #[test]
+    fn a_line_put_back_follows_the_unchanged_line_before_it_or_after_it_at_the_top() {
+        // b deleted (a pure deletion: no line of the change stays): the
+        // unchanged a above it says git adds the CR, by the index's a.
+        let index = b"a\nb\nc\n".to_vec();
+        let h = hunk_of("@@ -2 +1,0 @@\n-b\n");
+        let file = b"a\r\nc\r\n".to_vec();
+        assert_eq!(put_back(&file, &h, &at(&h, "-2"), Some(&index)), b"a\r\nb\r\nc\r\n".to_vec());
+        // (Without the index's text nothing says the CR is git's.)
+        assert_eq!(put_back(&file, &h, &at(&h, "-2"), None), b"a\r\nb\nc\r\n".to_vec());
+        // The first line deleted: the line after it says.
+        let h = hunk_of("@@ -1 +0,0 @@\n-a\n");
+        assert_eq!(put_back(b"b\r\nc\r\n", &h, &at(&h, "-1"), Some(&index)), b"a\r\nb\r\nc\r\n".to_vec());
+        // Several in a row, and a file that ends with no newline: its last
+        // line gets one, CR LF too, when lines are put back below it.
+        let h = hunk_of("@@ -2,3 +2 @@\n-b\n-c\n-d\n+B\n\\ No newline at end of file\n");
+        let index = b"a\nb\nc\nd\n".to_vec();
+        assert_eq!(put_back(b"a\r\nB", &h, &at(&h, "-3,-4"), Some(&index)), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
+        assert_eq!(put_back(b"a\r\nB", &h, &at(&h, "-2,+2,-3,-4"), Some(&index)), b"a\r\nb\r\nc\r\nd\r\n".to_vec());
+        // The index's own last line had no newline: it still has none, last.
+        let h = hunk_of("@@ -2 +2 @@\n-b\n\\ No newline at end of file\n+B\n");
+        assert_eq!(put_back(b"a\r\nB\r\n", &h, &at(&h, "-2,+2"), Some(b"a\nb")), b"a\r\nb".to_vec());
+    }
+
+    #[test]
+    fn a_files_own_mix_of_endings_stays_as_git_has_it() {
+        // No conversion: git's text is the file's, CRs and all, so whatever
+        // the lines around it end with, a line put back is the index's own.
+        let index = b"a\r\nb\nc\r\nd\n".to_vec();
+        // b (LF on purpose, between two CR LF lines) changed, and d.
+        let h = hunk_of("@@ -2 +2 @@\n-b\n+B\r\n@@ -4 +4 @@\n-d\n+D\n");
+        let file = b"a\r\nB\r\nc\r\nD\n".to_vec();
+        for (spec, want) in [
+            ("-2,+2", b"a\r\nb\nc\r\nD\n".to_vec()),
+            ("-2", b"a\r\nB\r\nb\nc\r\nD\n".to_vec()),
+            ("-4,+4", b"a\r\nB\r\nc\r\nd\n".to_vec()),
+        ] {
+            assert_eq!(put_back(&file, &h, &at(&h, spec), Some(&index)), want, "{spec}");
+            assert_eq!(revert(&file, &h, &at(&h, spec)), want, "{spec}: what revert gives");
+        }
+        // b deleted: the CR LF line above it is git's own, so b keeps its LF.
+        let h = hunk_of("@@ -2 +1,0 @@\n-b\n");
+        assert_eq!(put_back(b"a\r\nc\r\nd\n", &h, &at(&h, "-2"), Some(&index)), index);
+        // A CR LF file git doesn't convert: its lines come back with their CR.
+        let h = hunk_of("@@ -2 +2 @@\n-b\r\n+B\r\n");
+        assert_eq!(put_back(b"a\r\nB\r\n", &h, &at(&h, "-2,+2"), Some(b"a\r\nb\r\n")), b"a\r\nb\r\n".to_vec());
+    }
+
+    #[test]
+    fn a_file_with_no_cr_gets_its_lines_back_as_revert_gives_them() {
+        for (diff, file) in [(BUG, file_of("1-39 400 410 420 43-45")), (THREE_TWO, file_of("1-9 100 110 13-20")), (TWO_IN_ONE, file_of("1 2 30 40 5 6 70 80 9"))] {
+            let h = hunk_of(diff);
+            let lines: Vec<String> = h[0].lines.iter().filter(|l| l.kind != b' ').map(|l| match l.kind {
+                b'-' => format!("-{}", l.old.unwrap()),
+                _ => format!("+{}", l.new.unwrap()),
+            }).collect();
+            for k in 1..=lines.len() {
+                for spec in lines.windows(k).map(|w| w.join(",")) {
+                    assert_eq!(put_back(&file, &h, &at(&h, &spec), None), revert(&file, &h, &at(&h, &spec)), "{diff:?} {spec}");
+                }
+            }
+        }
     }
 
     #[test]
