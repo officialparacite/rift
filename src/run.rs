@@ -13,12 +13,16 @@ use std::process::Command;
 /// Flags on every read: they stop git writing anything under .git. Without
 /// them a status refreshes the index, the folder watch sees the write, and
 /// the next refresh starts all over again (RAM learned this the hard way).
+/// `core.fsmonitor=` (empty) turns git's file system monitor off on every
+/// git that has one: from 2.36 an empty value is false, and 2.16 to 2.35
+/// read the setting as the path of a hook program, where empty means none
+/// (`false` there is a hook named false, which git runs on every read).
 /// `safe.bareRepository=explicit` keeps a bare repo inside a clone from
-/// running its filters.
+/// running its filters (git 2.38 and newer: older ones don't know it).
 const READ: &[&str] = &[
     "--no-optional-locks",
     "-c",
-    "core.fsmonitor=false",
+    "core.fsmonitor=",
     "-c",
     "safe.bareRepository=explicit",
 ];
@@ -125,6 +129,11 @@ const UNSET: &[&str] = &[
     // alone reads.
     "GIT_PREFIX",
     "GIT_CONFIG",
+    // The folder a command in a submodule names its paths from, which git
+    // before 2.40 set for its own commands in submodules and lists among a
+    // repository's variables: set, those gits refuse every command that
+    // doesn't take it.
+    "GIT_INTERNAL_SUPER_PREFIX",
 ];
 
 /// A git command in CWD with Rift's pins (`PINS`) and environment: `UNSET`
@@ -426,5 +435,16 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_turn_the_file_system_monitor_off_with_a_value_every_git_reads_as_none() {
+        // Empty: no hook program for git 2.16 to 2.35 (which read the setting
+        // as a hook's path, and would run one named "false" on every read),
+        // and false for 2.36 and newer (which read it as a yes or no first).
+        let pins: Vec<&str> = READ.windows(2).filter(|w| w[0] == "-c").map(|w| w[1]).collect();
+        assert!(pins.contains(&"core.fsmonitor="), "{pins:?}");
+        let out = git(Path::new("/"), &["config", "--bool", "--get", "core.fsmonitor"]).unwrap();
+        assert_eq!(out.text().trim(), "false", "{}", out.err);
     }
 }

@@ -1612,8 +1612,8 @@ fn grep_root(given: &str, f: &Flags, has: &dyn Fn(&str) -> bool) -> Result<Optio
     let more = |base: &str| -> Vec<Vec<String>> {
         let mut args: Vec<String> = match source {
             Source::Diff => vec!["diff".into(), base.to_string(), "-M".into()],
-            Source::Todo => vec!["diff".into()],
-            Source::Staged => vec!["diff".into(), "--cached".into(), base.to_string(), "-M".into()],
+            Source::Todo => vec!["diff".into(), scan::ITA.into()],
+            Source::Staged => vec!["diff".into(), "--cached".into(), scan::ITA.into(), base.to_string(), "-M".into()],
             Source::Show(rev) => vec!["show".into(), "--format=".into(), scan::FIRST_PARENT.into(), "-M".into(), rev.clone()],
         };
         for a in ["--no-color", "--no-ext-diff", "--no-textconv", &context, "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"] {

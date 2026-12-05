@@ -121,12 +121,25 @@ impl Source {
 
 /// `git rev-parse` for the top and the common dir in one go: each option
 /// prints its own line, and a folder that isn't in a repository fails on the
-/// first exactly as it would alone.
-const WHERE: &[&str] = &["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"];
+/// first exactly as it would alone. The common dir comes twice, as git
+/// writes it and absolute (`--path-format`, git 2.31): an older git prints
+/// that option back instead, and then `where_of` makes the first one
+/// absolute itself, as git would.
+const WHERE: &[&str] = &["rev-parse", "--show-toplevel", "--git-common-dir", "--path-format=absolute", "--git-common-dir"];
+/// What an older git prints back for the option it doesn't know.
+const NO_FORMAT: &str = "--path-format=absolute";
 /// One `git status` for the head's line and the files: `--branch` adds the
 /// `# ` fields in front, `-uall` lists the files in a new folder, not just
 /// the folder.
 const STATUS: &[&str] = &["status", "--porcelain=v2", "--branch", "-z", "-uall"];
+
+/// How a file added with `git add -N` (intent to add) reads in a diff that
+/// compares the index: not in it yet (so not staged), and new against it.
+/// git 2.19 made that the default; 2.11 to 2.18 need asking, or they show
+/// the file staged as an empty one and changed from empty since. Never on a
+/// diff from the last commit to the files (`git diff HEAD`), where those
+/// gits would leave the file out altogether.
+pub const ITA: &str = "--ita-invisible-in-index";
 
 /// The repository's top and its common dir from WHERE's answer; None when
 /// the folder isn't in a repository, which isn't an error: changes get into
@@ -146,10 +159,67 @@ fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
         return Err(Error::new(Code::GitFailed, format!("git rev-parse: {why}")).at(dir.display().to_string()));
     }
     let text = out.text();
-    let mut lines = text.lines();
-    let top = PathBuf::from(lines.next().unwrap_or("").trim());
-    let common = lines.next().unwrap_or("").trim().to_string();
-    Ok(Some((top, common)))
+    let lines: Vec<&str> = text.lines().collect();
+    let (top, common) = match lines.iter().position(|l| *l == NO_FORMAT) {
+        // The top, the common dir as git writes it, and absolute.
+        None => (lines.first().copied(), lines.get(2).map(|c| c.trim().to_string())),
+        // A git before 2.31: the common dir is the line before the option,
+        // relative to DIR (where git ran) unless it's absolute. And before
+        // 2.25 --show-toplevel prints nothing where there is no work tree (a
+        // .git folder, a bare repository) instead of failing.
+        Some(at) => (
+            (at == 2).then(|| lines[0]),
+            at.checked_sub(1).map(|i| real_path(&dir.join(lines[i].trim())).display().to_string()),
+        ),
+    };
+    let Some(top) = top else {
+        // As git 2.25 and newer say it.
+        return Err(Error::new(Code::GitFailed, "git rev-parse: fatal: this operation must be run in a work tree")
+            .at(dir.display().to_string()));
+    };
+    Ok(Some((PathBuf::from(top.trim()), common.unwrap_or_default())))
+}
+
+/// PATH (absolute) as git's own real path writes it, which is what
+/// `--path-format=absolute` prints: each symbolic link on the way followed,
+/// `..` taking off the part before it, every other part as it is spelled
+/// (macOS's own realpath would spell a name as the disk does), and a part
+/// that isn't there kept as it is.
+fn real_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let parts = |p: &Path| -> Vec<std::ffi::OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> = parts(path).into();
+    let mut done = PathBuf::from("/");
+    // git gives up after 32 links (MAXSYMLINKS), as a loop would never end.
+    let mut links = 0;
+    while let Some(part) = todo.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(to) if links < 32 => {
+                links += 1;
+                if to.is_absolute() {
+                    done = PathBuf::from("/");
+                }
+                for p in parts(&to).into_iter().rev() {
+                    todo.push_front(p);
+                }
+            }
+            _ => done = next,
+        }
+    }
+    done
 }
 
 fn repo_from(top: PathBuf, common: &str, status: &str) -> Repo {
@@ -330,14 +400,14 @@ fn listing_jobs(source: &Source, base: &str) -> Vec<Vec<String>> {
             crate::review::diff_args("B", base, &[]),
         ],
         Source::Todo => vec![
-            s(&["diff", "--numstat", "-z"]),
+            s(&["diff", ITA, "--numstat", "-z"]),
             crate::review::diff_args("C", base, &[]),
             crate::review::diff_args("A", base, &[]),
             crate::review::diff_args("B", base, &[]),
         ],
         Source::Staged => vec![
-            s(&["diff", "--cached", "-M", base, "--name-status", "-z"]),
-            s(&["diff", "--cached", "-M", base, "--numstat", "-z"]),
+            s(&["diff", "--cached", ITA, "-M", base, "--name-status", "-z"]),
+            s(&["diff", "--cached", ITA, "-M", base, "--numstat", "-z"]),
             crate::review::diff_args("A", base, &[]),
         ],
         Source::Show(rev) => vec![
@@ -645,7 +715,7 @@ fn commit_of(repo: &Repo, rev: &str, out: Result<Out>) -> Result<Commit> {
         short: parts.next().unwrap_or("").to_string(),
         subject: parts.next().unwrap_or("").to_string(),
         author: parts.next().unwrap_or("").to_string(),
-        when: parts.next().unwrap_or("").to_string(),
+        when: zulu(parts.next().unwrap_or("")),
         parent: None,
         parents: 0,
     };
@@ -654,6 +724,15 @@ fn commit_of(repo: &Repo, rev: &str, out: Result<Out>) -> Result<Commit> {
     commit.parent = parents.first().map(|p| p.to_string());
     commit.parents = parents.len();
     Ok(commit)
+}
+
+/// A strict ISO 8601 time (`%aI`) as git 2.45 and newer write it: UTC as
+/// "Z", where older gits write "+00:00".
+fn zulu(when: &str) -> String {
+    match when.strip_suffix("+00:00") {
+        Some(t) => format!("{t}Z"),
+        None => when.to_string(),
+    }
 }
 
 /// Says, as `look` would, when REV names no commit: for a read that found
@@ -771,6 +850,10 @@ pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>
             args.push("diff".into());
             if matches!(source, Source::Staged) {
                 args.push("--cached".into());
+            }
+            // The two that compare the index.
+            if !matches!(source, Source::Diff) {
+                args.push(ITA.into());
             }
             if !matches!(source, Source::Todo) {
                 args.extend([base.to_string(), "-M".into()]);
@@ -1022,7 +1105,7 @@ mod tests {
         // What's reviewed is the index against the last commit: --cached, and
         // a rename by both names too.
         let staged = file_diff_args(&Source::Staged, "HEAD", "n", Some("o"), 3);
-        assert_eq!(staged[..4], ["diff", "--cached", "HEAD", "-M"]);
+        assert_eq!(staged[..5], ["diff", "--cached", ITA, "HEAD", "-M"]);
         assert_eq!(staged[staged.len() - 2..], [":(literal)n", ":(literal)o"]);
         // Hunks as near as the context makes them, whatever
         // diff.interHunkContext says.
@@ -1087,5 +1170,168 @@ mod tests {
         for other in ["HEAD", "abc123", "HEAD^", "HEAD~2^", "HEAD~x", "~3", "HEAD@{1}~2", "a:b~1"] {
             assert_eq!(steps_back(other), None, "{other}");
         }
+    }
+
+    fn answer(text: &str) -> Result<Out> {
+        Ok(Out { code: 0, out: text.as_bytes().to_vec(), err: String::new() })
+    }
+
+    #[test]
+    fn where_a_folder_is_reads_every_gits_answer_alike() {
+        let sub = Path::new("/x/repo/sub/deep");
+        let want = Some((PathBuf::from("/x/repo"), "/x/repo/.git".to_string()));
+        // git 2.31 and newer: the top, the common dir as git writes it, and
+        // absolute.
+        assert_eq!(where_of(answer("/x/repo\n../../.git\n/x/repo/.git\n"), sub).unwrap(), want);
+        // Older: the option comes back as a line, and the common dir before
+        // it is made absolute against the folder git ran in.
+        assert_eq!(where_of(answer("/x/repo\n../../.git\n--path-format=absolute\n../../.git\n"), sub).unwrap(), want);
+        assert_eq!(where_of(answer("/x/repo\n.git\n--path-format=absolute\n.git\n"), Path::new("/x/repo")).unwrap(), want);
+        // A linked worktree's (or a submodule's) is absolute already.
+        let wt = Some((PathBuf::from("/x/wt"), "/x/repo/.git".to_string()));
+        assert_eq!(where_of(answer("/x/wt\n/x/repo/.git\n--path-format=absolute\n/x/repo/.git\n"), Path::new("/x/wt/a")).unwrap(), wt);
+        // Before 2.25 a folder with no work tree (a .git folder, a bare
+        // repository) has no top, and says so as git 2.25 and newer say it.
+        for none in [".\n--path-format=absolute\n.\n", "..\n--path-format=absolute\n..\n"] {
+            let e = where_of(answer(none), Path::new("/x/repo/.git")).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (Code::GitFailed, "git rev-parse: fatal: this operation must be run in a work tree"));
+            assert_eq!(e.at.as_deref(), Some("/x/repo/.git"));
+        }
+        // No repository at all is no error.
+        let not = Out { code: 128, out: Vec::new(), err: "fatal: not a git repository (or any of the parent directories): .git\n".into() };
+        assert_eq!(where_of(Ok(not), sub).unwrap(), None);
+        // The name comes from the common dir, wherever the folder is.
+        let (top, common) = where_of(answer("/x/repo\n../../.git\n--path-format=absolute\n../../.git\n"), sub).unwrap().unwrap();
+        assert_eq!(repo_from(top, &common, "").name, "repo");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_path_is_made_real_as_git_makes_it() {
+        let tmp = std::env::temp_dir().join(format!("rift-real-{}", crate::patch::unique()));
+        std::fs::create_dir_all(tmp.join("store/real.git")).unwrap();
+        std::fs::create_dir_all(tmp.join("repo/sub")).unwrap();
+        let tmp = tmp.canonicalize().unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, tmp.join(at)).unwrap();
+        // A relative link, an absolute one, and a link to a link.
+        link("../store/real.git", "repo/.git");
+        link(&tmp.join("store").display().to_string(), "abs");
+        link("abs", "chain");
+        let real = |p: &str| real_path(&tmp.join(p));
+        assert_eq!(real("repo/sub/../.git"), tmp.join("store/real.git"));
+        assert_eq!(real("repo/.git"), tmp.join("store/real.git"));
+        assert_eq!(real("abs/real.git"), tmp.join("store/real.git"));
+        assert_eq!(real("chain/real.git/../x"), tmp.join("store/x"), "a part that isn't there is kept");
+        // `..` after a link takes off a part of where the link goes.
+        assert_eq!(real("repo/.git/.."), tmp.join("store"));
+        // Every other part as it is spelled (macOS's realpath would spell it
+        // as the disk does).
+        assert_eq!(real("repo/sub/./"), tmp.join("repo/sub"));
+        assert_eq!(real_path(Path::new("/no/such/../place")), PathBuf::from("/no/place"));
+        // A loop of links stops (git gives up after 32).
+        link("loop2", "loop1");
+        link("loop1", "loop2");
+        let _ = real("loop1/x");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_older_gits_common_dir_is_made_absolute_exactly_as_git_itself_makes_it() {
+        // In each layout, the answer a git before 2.31 gives (the option
+        // printed back, the common dir as git writes it) reads as this git's
+        // own --path-format=absolute answer does.
+        let run = |dir: &Path, args: &[&str]| {
+            let out = crate::run::git_write(dir, args).unwrap();
+            assert!(out.ok(), "git {args:?} in {}: {}", dir.display(), out.err);
+            out.text()
+        };
+        let tmp = std::env::temp_dir().join(format!("rift-where-{}", crate::patch::unique()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = tmp.canonicalize().unwrap();
+        let mut folders = Vec::new();
+        // A repository, a folder deep in it, and a linked worktree of it.
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("a/b")).unwrap();
+        run(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a/b/f.txt"), "f\n").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"]);
+        run(&repo, &["worktree", "add", "-q", "--detach", &tmp.join("wt").display().to_string()]);
+        folders.extend([repo.clone(), repo.join("a/b"), tmp.join("wt"), tmp.join("wt/a")]);
+        // A repository whose git dir is elsewhere (a .git file names it), and
+        // one whose .git is a link to another folder.
+        let sep = tmp.join("sep");
+        std::fs::create_dir_all(&sep).unwrap();
+        std::fs::create_dir_all(tmp.join("store")).unwrap();
+        run(&sep, &["init", "-q", &format!("--separate-git-dir={}", tmp.join("store/sep.git").display())]);
+        std::fs::create_dir_all(sep.join("in")).unwrap();
+        let linked = tmp.join("linked");
+        std::fs::create_dir_all(linked.join("in")).unwrap();
+        run(&tmp, &["init", "-q", "--bare", "store/linked.git"]);
+        run(&tmp.join("store/linked.git"), &["config", "core.bare", "false"]);
+        std::os::unix::fs::symlink("../store/linked.git", linked.join(".git")).unwrap();
+        folders.extend([sep.clone(), sep.join("in"), linked.clone(), linked.join("in")]);
+        let mut compared = 0;
+        for dir in &folders {
+            let text = run(dir, &["rev-parse", "--show-toplevel", "--git-common-dir", "--path-format=absolute", "--git-common-dir"]);
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.contains(&NO_FORMAT) {
+                // This git is older than 2.31 itself: nothing to compare with.
+                continue;
+            }
+            let (top, written, absolute) = (lines[0], lines[1], lines[2]);
+            let new = where_of(answer(&text), dir).unwrap().unwrap();
+            assert_eq!(new, (PathBuf::from(top), absolute.to_string()), "{}", dir.display());
+            let old = where_of(answer(&format!("{top}\n{written}\n{NO_FORMAT}\n{written}\n")), dir).unwrap().unwrap();
+            assert_eq!(old, new, "{} ({written})", dir.display());
+            compared += 1;
+        }
+        assert!(compared == 0 || compared == folders.len(), "{compared} of {} layouts compared with this git's own answer", folders.len());
+        // The common dir the links lead to names the repository.
+        let (top, common) = where_of(answer(&run(&linked.join("in"), WHERE)), &linked.join("in")).unwrap().unwrap();
+        assert_eq!((top, repo_from(PathBuf::new(), &common, "").name), (linked.clone(), "linked".to_string()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_commits_time_in_utc_is_written_with_z_whatever_the_git() {
+        assert_eq!(zulu("2026-01-02T03:04:05+00:00"), "2026-01-02T03:04:05Z");
+        for same in ["2026-01-02T03:04:05Z", "2026-01-02T08:34:05+05:30", "2026-01-01T22:04:05-05:00", ""] {
+            assert_eq!(zulu(same), same);
+        }
+        let repo = Repo {
+            name: "x".into(),
+            top: PathBuf::from("/x"),
+            branch: None,
+            initial: false,
+            upstream: false,
+            ahead: 0,
+            behind: 0,
+            head: None,
+            base: "HEAD".into(),
+        };
+        let old = answer("c\u{0}c\u{0}s\u{0}T\u{0}2026-01-02T03:04:05+00:00\u{0}\n");
+        assert_eq!(commit_of(&repo, "HEAD", old).unwrap().when, "2026-01-02T03:04:05Z");
+    }
+
+    #[test]
+    fn the_diffs_that_compare_the_index_read_an_intent_to_add_file_as_not_in_it() {
+        // `git add -N`: not staged, new against the index (git 2.19's
+        // default, asked for so 2.15 to 2.18 answer the same). Never on a diff
+        // from the last commit to the files: those gits would leave the file
+        // out of it.
+        let has = |args: &[String]| args.iter().any(|a| a == ITA);
+        assert!(has(&crate::review::diff_args("A", "HEAD", &[])) && has(&crate::review::diff_args("B", "HEAD", &[])));
+        assert!(!has(&crate::review::diff_args("C", "HEAD", &[])));
+        assert!(has(&file_diff_args(&Source::Todo, "HEAD", "f", None, 3)) && has(&file_diff_args(&Source::Staged, "HEAD", "f", None, 3)));
+        assert!(!has(&file_diff_args(&Source::Diff, "HEAD", "f", None, 3)));
+        assert!(!has(&file_diff_args(&Source::Show("HEAD".into()), "HEAD", "f", None, 3)));
+        let jobs = |s: Source| listing_jobs(&s, "HEAD");
+        // diff: its own numstat is from the last commit (C), then C, A, B.
+        assert_eq!(jobs(Source::Diff).iter().map(|j| has(j)).collect::<Vec<_>>(), [false, false, true, true]);
+        assert_eq!(jobs(Source::Todo).iter().map(|j| has(j)).collect::<Vec<_>>(), [true, false, true, true]);
+        assert_eq!(jobs(Source::Staged).iter().map(|j| has(j)).collect::<Vec<_>>(), [true, true, true]);
+        assert!(jobs(Source::Show("HEAD".into())).iter().all(|j| !has(j)));
     }
 }

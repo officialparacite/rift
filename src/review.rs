@@ -263,13 +263,15 @@ const DIFF: &[&str] =
 
 /// The `git diff` that reads one of the three: C (the last commit against the
 /// files), A (the last commit against the index) or B (the index against
-/// the files), for PATHS or the whole repository.
+/// the files), for PATHS or the whole repository. A and B, which compare
+/// the index, read a file added with `git add -N` as not in it yet
+/// (`scan::ITA`).
 pub fn diff_args(which: &str, base: &str, paths: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = vec!["diff".into()];
     match which {
         "C" => args.extend(["-M".to_string(), base.to_string()]),
-        "A" => args.extend(["--cached".to_string(), "-M".into(), base.to_string()]),
-        _ => {}
+        "A" => args.extend(["--cached".to_string(), crate::scan::ITA.into(), "-M".into(), base.to_string()]),
+        _ => args.push(crate::scan::ITA.into()),
     }
     args.extend(DIFF.iter().map(|a| a.to_string()));
     if !paths.is_empty() {
