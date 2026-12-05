@@ -1287,7 +1287,8 @@ mod tests {
             assert_eq!(old, new, "{} ({written})", dir.display());
             compared += 1;
         }
-        assert!(compared == 0 || compared == folders.len(), "{compared} of {} layouts compared with this git's own answer", folders.len());
+        let new_enough = crate::run::version().is_some_and(|v| (v.major, v.minor) >= (2, 31));
+        assert_eq!(compared, if new_enough { folders.len() } else { 0 }, "layouts compared with this git's own answer");
         // The common dir the links lead to names the repository.
         let (top, common) = where_of(answer(&run(&linked.join("in"), WHERE)), &linked.join("in")).unwrap().unwrap();
         assert_eq!((top, repo_from(PathBuf::new(), &common, "").name), (linked.clone(), "linked".to_string()));

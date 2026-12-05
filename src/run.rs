@@ -142,8 +142,14 @@ const UNSET: &[&str] = &[
 /// and quotes the rest beside its own English). GNU gettext reads LANGUAGE
 /// ahead of LC_ALL, LC_MESSAGES and LANG, and C there means no translation,
 /// so nothing but the messages changes: not the character set, and not the
-/// locale git's filters and hooks run in.
+/// locale git's filters and hooks run in. The first one starts the check of
+/// git's version (`gate`) alongside it.
 fn command(cwd: &Path) -> Command {
+    checking();
+    base(cwd)
+}
+
+fn base(cwd: &Path) -> Command {
     let mut cmd = Command::new(program());
     cmd.args(PINS);
     cmd.env("LANGUAGE", "C");
@@ -152,6 +158,106 @@ fn command(cwd: &Path) -> Command {
     }
     cmd.current_dir(cwd);
     cmd
+}
+
+// ---------------------------------------------------------------- which git
+
+/// The oldest git Rift works with, as (major, minor). Every git from here on
+/// answers Rift as the newest gits do (where an older one lacks an option,
+/// Rift gets the same answer without it: `scan::WHERE`, `scan::ITA`, the
+/// fsmonitor pin in `READ`); an older git would answer some reads wrongly,
+/// so Rift refuses it (`gate`) and runs nothing. Why this line: `git
+/// --no-optional-locks` is 2.15 (without it a read can rewrite the index
+/// under the folder watch, and no option or variable older gits know says
+/// the same), and 2.15 and 2.16 before 2.16.3 write a file moved in the work
+/// tree and added with `git add -N` into the status wrongly (the old name
+/// alone, as a rename), which no other read puts right. 2.17 is the first
+/// release with neither.
+pub const OLDEST: (u32, u32) = (2, 17);
+
+/// A git's version, as `git --version` says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// As git wrote it: "2.25.1", "2.45.1.windows.1".
+    pub text: String,
+}
+
+/// The version in `git --version`'s answer: "git version 2.25.1", "git
+/// version 2.39.5 (Apple Git-154)", "git version 2.45.1.windows.1", "git
+/// version 2.43.0.rc1.5.gabcdef". None when it says no version Rift can
+/// read (a wrapper that writes something else).
+pub fn parse_version(answer: &str) -> Option<Version> {
+    let word = answer.trim().strip_prefix("git version ")?.split_whitespace().next()?;
+    let mut parts = word.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(Version { major, minor, patch, text: word.to_string() })
+}
+
+/// This git's version, asked once per run (None when git can't be run, or
+/// says no version Rift can read).
+pub fn version() -> Option<&'static Version> {
+    static V: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let began = std::time::Instant::now();
+        let out = base(Path::new("/")).arg("--version").output().ok()?;
+        if crate::timing::on() {
+            crate::timing::took("git --version", began);
+        }
+        parse_version(&String::from_utf8_lossy(&out.stdout))
+    })
+    .as_ref()
+}
+
+/// Starts asking for git's version, once, on a thread of its own: the
+/// first git Rift runs doesn't wait for it, only `gate` does.
+fn checking() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            version();
+        });
+    });
+}
+
+/// Refuses a git older than `OLDEST` (once its version is known, from
+/// `git --version`): `old_git`, saying both versions. A git whose version
+/// can't be read is let through.
+pub fn gate() -> Result<()> {
+    refuse(version())
+}
+
+fn refuse(v: Option<&Version>) -> Result<()> {
+    match v {
+        Some(v) if (v.major, v.minor) < OLDEST => Err(Error::new(
+            Code::OldGit,
+            format!("rift needs git {}.{} or newer; this machine has git {}", OLDEST.0, OLDEST.1, v.text),
+        )
+        .help(format!(
+            "{} is git {}: install git {}.{} or newer, or put a newer git ahead of it on PATH",
+            which_git().display(),
+            v.text,
+            OLDEST.0,
+            OLDEST.1
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Where the git Rift runs is: `program()`, found on PATH as a shell finds
+/// it when that's a bare name.
+fn which_git() -> PathBuf {
+    let git = Path::new(program());
+    if git.is_absolute() {
+        return git.to_path_buf();
+    }
+    std::env::var_os("PATH")
+        .and_then(|p| std::env::split_paths(&p).map(|d| d.join(git)).find(|p| p.is_file()))
+        .unwrap_or_else(|| git.to_path_buf())
 }
 
 pub struct Out {
@@ -215,14 +321,14 @@ pub fn git<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
     let mut cmd = command(cwd);
     cmd.args(READ);
     cmd.args(args);
-    at(cmd, cwd)
+    at(cmd, cwd, false)
 }
 
 /// Runs git without the read flags, for commands that must write (apply).
 pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
     let mut cmd = command(cwd);
     cmd.args(args);
-    at(cmd, cwd)
+    at(cmd, cwd, true)
 }
 
 /// Runs git without the read flags, with INPUT on its stdin (hash-object
@@ -232,6 +338,7 @@ pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Resul
     use std::process::Stdio;
     let mut cmd = command(cwd);
     cmd.args(args);
+    gate()?;
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -256,13 +363,22 @@ pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Resul
     Ok(Out { code: o.status.code().unwrap_or(-1), out: o.stdout, err: String::from_utf8_lossy(&o.stderr).into_owned() })
 }
 
-fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {
+/// Runs CMD and reads its answer. A git that writes (WRITE) runs only once
+/// git's version has passed `gate`; a read runs alongside the version check
+/// and its answer is held back until the check has passed.
+fn at(mut cmd: Command, cwd: &Path, write: bool) -> Result<Out> {
+    if write {
+        gate()?;
+    }
     let began = std::time::Instant::now();
     let out = cmd.output();
     if crate::timing::on() {
         // (Without the pins, which every call has.)
         let args: Vec<String> = cmd.get_args().skip(PINS.len()).map(|a| a.to_string_lossy().into_owned()).collect();
         crate::timing::took(&format!("git {}", args.join(" ")), began);
+    }
+    if !write {
+        gate()?;
     }
     match out {
         Ok(o) => Ok(Out {
@@ -435,6 +551,57 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gits_version_is_the_numbers_it_says_first() {
+        let v = |s: &str| parse_version(s).map(|v| (v.major, v.minor, v.patch, v.text));
+        let at = |a, b, c, t: &str| Some((a, b, c, t.to_string()));
+        assert_eq!(v("git version 2.25.1\n"), at(2, 25, 1, "2.25.1"));
+        assert_eq!(v("git version 2.54.0 (Apple Git-157)\n"), at(2, 54, 0, "2.54.0"));
+        assert_eq!(v("git version 2.45.1.windows.1"), at(2, 45, 1, "2.45.1.windows.1"));
+        assert_eq!(v("git version 2.43.0.rc1.5.gabcdef0"), at(2, 43, 0, "2.43.0.rc1.5.gabcdef0"));
+        assert_eq!(v("git version 2.45.GIT"), at(2, 45, 0, "2.45.GIT"));
+        assert_eq!(v("git version 2.30"), at(2, 30, 0, "2.30"));
+        assert_eq!(v("  git version 1.8.3.1  \n"), at(1, 8, 3, "1.8.3.1"));
+        assert_eq!(v("git version 10.2.0"), at(10, 2, 0, "10.2.0"));
+        for none in ["", "git version", "git version \n", "git version x.y", "git version 2", "git version 2.x.1", "hub version 2.14.2", "2.30.1", "git: 'version' is not a git command"] {
+            assert_eq!(v(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_git_older_than_the_oldest_rift_works_with_is_refused_saying_both_versions() {
+        let git = |text: &str| parse_version(&format!("git version {text}")).unwrap();
+        let older = format!("{}.{}.9", OLDEST.0, OLDEST.1 - 1);
+        let e = refuse(Some(&git(&older))).unwrap_err();
+        assert_eq!(e.code, Code::OldGit);
+        assert_eq!(e.message, format!("rift needs git {}.{} or newer; this machine has git {older}", OLDEST.0, OLDEST.1));
+        let help = e.help.clone().unwrap_or_default();
+        assert!(help.contains(&format!("is git {older}")) && help.contains(&which_git().display().to_string()), "{help}");
+        assert_eq!((e.json()["code"].as_str(), e.json()["kind"].as_str()), (Some("old_git"), Some("error")));
+        for old in ["1.8.3.1", "1.99.0", "2.0.0"] {
+            assert_eq!(refuse(Some(&git(old))).unwrap_err().code, Code::OldGit, "{old}");
+        }
+        // The oldest itself, anything newer, and a git whose version can't
+        // be read are let through.
+        for fine in [format!("{}.{}", OLDEST.0, OLDEST.1), format!("{}.{}.0.rc0", OLDEST.0, OLDEST.1), format!("{}.{}.4", OLDEST.0, OLDEST.1 + 1), "2.54.0".into(), "3.0.0".into()] {
+            assert!(refuse(Some(&git(&fine))).is_ok(), "{fine}");
+        }
+        assert!(refuse(None).is_ok());
+    }
+
+    #[test]
+    fn this_git_says_its_version_once_and_is_new_enough() {
+        let v = version().expect("git says its version");
+        assert!(std::ptr::eq(v, version().unwrap()), "asked once, kept");
+        let out = std::process::Command::new(program()).arg("--version").output().unwrap();
+        assert_eq!(parse_version(&String::from_utf8_lossy(&out.stdout)).as_ref(), Some(v));
+        assert!(gate().is_ok(), "this machine's git is {}", v.text);
+        // Every runner passes the gate.
+        assert!(git(Path::new("/"), &["--version"]).unwrap().ok());
+        assert!(git_write(Path::new("/"), &["--version"]).unwrap().ok());
+        assert!(git_input(Path::new("/"), &["--version"], b"").unwrap().ok());
     }
 
     #[test]

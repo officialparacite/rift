@@ -309,6 +309,8 @@ fn do_scan(f: &Flags) -> Result<Value> {
     // Every folder at once: each is its own repository, so none waits.
     let source = &f.source;
     let roots = run::each(f.roots.iter().map(|given| move || scan_one(given, source)).collect());
+    // A git too old for Rift is the whole run's refusal, not each folder's.
+    run::gate()?;
     Ok(json!({ "rift": 1, "kind": "scan", "roots": roots }))
 }
 

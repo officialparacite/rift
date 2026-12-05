@@ -21,6 +21,9 @@ pub enum Code {
     GitFailed,
     /// git isn't installed.
     NoGit,
+    /// The git on this machine is older than the oldest Rift works with
+    /// (`run::OLDEST`): it would answer some reads wrongly, so Rift runs none.
+    OldGit,
     /// No such file in that folder or commit.
     NoSuchFile,
     /// No such commit: a --rev that names none, or one further back than
@@ -47,6 +50,7 @@ impl Code {
             Code::NotARepo => "not_a_repo",
             Code::GitFailed => "git_failed",
             Code::NoGit => "no_git",
+            Code::OldGit => "old_git",
             Code::NoSuchFile => "no_such_file",
             Code::NoCommit => "no_commit",
             Code::BadMessage => "bad_message",
