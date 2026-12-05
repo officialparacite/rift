@@ -1614,7 +1614,7 @@ fn grep_root(given: &str, f: &Flags, has: &dyn Fn(&str) -> bool) -> Result<Optio
             Source::Staged => vec!["diff".into(), "--cached".into(), base.to_string(), "-M".into()],
             Source::Show(rev) => vec!["show".into(), "--format=".into(), "-M".into(), rev.clone()],
         };
-        for a in ["--no-color", "--no-ext-diff", "--no-textconv", &context, "--src-prefix=a/", "--dst-prefix=b/"] {
+        for a in ["--no-color", "--no-ext-diff", "--no-textconv", &context, "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"] {
             args.push(a.into());
         }
         vec![args]

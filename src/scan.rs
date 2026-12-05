@@ -722,7 +722,9 @@ pub fn literal(p: &str) -> String {
 /// BASE, with OLD too for a rename: one change across two paths, which with
 /// only the new one git would call a new file. None for a file nobody
 /// added yet: it isn't in the repository at all, so git has nothing to
-/// compare, and its own text is the whole change (`added_whole`).
+/// compare, and its own text is the whole change (`added_whole`). CONTEXT
+/// lines around each change, and hunks only as near as that makes them
+/// (`--inter-hunk-context=0`, whatever `diff.interHunkContext` says).
 pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>, context: u32) -> Vec<String> {
     let ctx = format!("-U{context}");
     let mut args: Vec<String> = Vec::new();
@@ -735,7 +737,7 @@ pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>
             if !matches!(source, Source::Todo) {
                 args.extend([base.to_string(), "-M".into()]);
             }
-            for a in [ctx.as_str(), "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--"] {
+            for a in [ctx.as_str(), "--inter-hunk-context=0", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--"] {
                 args.push(a.into());
             }
             args.push(literal(path));
@@ -744,7 +746,7 @@ pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>
             }
         }
         Source::Show(rev) => {
-            for a in ["show", "--format=", &ctx, "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", rev, "--"] {
+            for a in ["show", "--format=", &ctx, "--inter-hunk-context=0", "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", rev, "--"] {
                 args.push(a.into());
             }
             args.push(literal(path));
@@ -960,6 +962,11 @@ mod tests {
         let staged = file_diff_args(&Source::Staged, "HEAD", "n", Some("o"), 3);
         assert_eq!(staged[..4], ["diff", "--cached", "HEAD", "-M"]);
         assert_eq!(staged[staged.len() - 2..], [":(literal)n", ":(literal)o"]);
+        // Hunks as near as the context makes them, whatever
+        // diff.interHunkContext says.
+        for args in [&diff, &todo, &show, &staged] {
+            assert!(args.contains(&"--inter-hunk-context=0".to_string()), "{args:?}");
+        }
     }
 
     #[test]

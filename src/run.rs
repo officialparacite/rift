@@ -1,6 +1,8 @@
 //! Running `git`. Everything Rift knows about a repository comes from the git
 //! program, never a library, so it behaves exactly as the person's own git
-//! does (their config, their hooks, their worktrees).
+//! does (their config, their hooks, their worktrees), except for the few
+//! settings that would change what git writes where Rift reads it: those are
+//! set back to git's defaults on every call (`PINS`, `UNSET`).
 use crate::err::{Code, Error, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,86 @@ const READ: &[&str] = &[
     "-c",
     "safe.bareRepository=explicit",
 ];
+
+/// Settings a person's or a repository's git config can hold that change
+/// what git writes where Rift reads it, each set back to git's own default
+/// for every git Rift runs (a `-c` beats every config file). Each one is
+/// the default, so with none of them set nothing changes:
+/// - core.quotePath: a name with odd characters is quoted in a patch's
+///   headers (false writes it as it is, and the patch Rift hands on changes).
+/// - diff.renames, status.renames: renames are found, and copies aren't, in
+///   the diffs that don't say -M and in the status (whose renames otherwise
+///   follow diff.renames), so the status and every diff agree on them.
+/// - diff.ignoreSubmodules: a submodule's new commits and changes show (an
+///   `ignore` in .gitmodules still counts, as it does by default).
+/// - diff.submodule: a submodule's change is its two "Subproject commit"
+///   lines, not a log of its commits or a diff of its files.
+/// - diff.suppressBlankEmpty: an empty unchanged line keeps its space, so it
+///   still reads as a line of its hunk.
+/// - log.showSignature: no signature check ahead of git show's answer.
+/// - log.showRoot: a repository's first commit shows what it added.
+/// - i18n.logOutputEncoding: a commit's subject comes as UTF-8
+///   (i18n.commitEncoding would re-encode it too).
+/// - apply.whitespace, apply.ignoreWhitespace: git apply makes a change
+///   exactly as it is (fix would change its lines and error refuse them;
+///   ignoring whitespace would match lines that differ), so what lands is
+///   what Rift showed, and the same patch backwards puts it all back.
+///
+/// What only says how much to show is pinned by each command's own options
+/// (-U, --inter-hunk-context, --no-color, --no-ext-diff, --no-textconv, the
+/// prefixes, -uall). Settings that are the person's view of their files are
+/// left as they are: the diff algorithm, which files are binary, line ends
+/// and filters, rename limits, the length of short ids.
+const PINS: &[&str] = &[
+    "-c",
+    "core.quotePath=true",
+    "-c",
+    "diff.renames=true",
+    "-c",
+    "status.renames=true",
+    "-c",
+    "diff.ignoreSubmodules=none",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "log.showRoot=true",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-c",
+    "apply.whitespace=warn",
+    "-c",
+    "apply.ignoreWhitespace=no",
+];
+
+/// Variables of git's environment that would override what Rift asks for,
+/// taken out: GIT_DIFF_OPTS (its -uN beats every diff's own -U, so a -U0
+/// read would have context lines), GIT_LITERAL_PATHSPECS (a `:(literal)x`
+/// would be a name of its own and match nothing) and GIT_ICASE_PATHSPECS (a
+/// name would match others that differ only in case, and git add or git
+/// checkout would take those too).
+const UNSET: &[&str] = &["GIT_DIFF_OPTS", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+
+/// A git command in CWD with Rift's pins (`PINS`) and environment: `UNSET`
+/// taken out, and git's messages in English, whatever the person's language
+/// (Rift reads some of them, "not a git repository" and git apply's reasons,
+/// and quotes the rest beside its own English). GNU gettext reads LANGUAGE
+/// ahead of LC_ALL, LC_MESSAGES and LANG, and C there means no translation,
+/// so nothing but the messages changes: not the character set, and not the
+/// locale git's filters and hooks run in.
+fn command(cwd: &Path) -> Command {
+    let mut cmd = Command::new(program());
+    cmd.args(PINS);
+    cmd.env("LANGUAGE", "C");
+    for name in UNSET {
+        cmd.env_remove(name);
+    }
+    cmd.current_dir(cwd);
+    cmd
+}
 
 pub struct Out {
     pub code: i32,
@@ -77,18 +159,16 @@ fn real_git() -> Option<std::ffi::OsString> {
 
 /// Runs git in `cwd` with Rift's read flags in front.
 pub fn git<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
-    let mut cmd = Command::new(program());
+    let mut cmd = command(cwd);
     cmd.args(READ);
     cmd.args(args);
-    cmd.current_dir(cwd);
     at(cmd, cwd)
 }
 
 /// Runs git without the read flags, for commands that must write (apply).
 pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
-    let mut cmd = Command::new(program());
+    let mut cmd = command(cwd);
     cmd.args(args);
-    cmd.current_dir(cwd);
     at(cmd, cwd)
 }
 
@@ -97,9 +177,8 @@ pub fn git_write<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Out> {
 pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Result<Out> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut cmd = Command::new(program());
+    let mut cmd = command(cwd);
     cmd.args(args);
-    cmd.current_dir(cwd);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -128,7 +207,8 @@ fn at(mut cmd: Command, cwd: &Path) -> Result<Out> {
     let began = std::time::Instant::now();
     let out = cmd.output();
     if crate::timing::on() {
-        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        // (Without the pins, which every call has.)
+        let args: Vec<String> = cmd.get_args().skip(PINS.len()).map(|a| a.to_string_lossy().into_owned()).collect();
         crate::timing::took(&format!("git {}", args.join(" ")), began);
     }
     match out {
@@ -217,4 +297,59 @@ pub fn each<T: Send, W: FnOnce() -> T + Send>(work: Vec<W>) -> Vec<T> {
         let handles: Vec<_> = work.into_iter().map(|w| s.spawn(w)).collect();
         handles.into_iter().map(|h| h.join().expect("a thread panicked")).collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn every_git_runs_with_the_pins_and_its_messages_in_english() {
+        let cmd = command(Path::new("/"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), PINS.iter().map(OsStr::new).collect::<Vec<_>>());
+        for pair in PINS.chunks(2) {
+            assert!(pair[0] == "-c" && pair.len() == 2 && pair[1].contains('='), "{pair:?}");
+        }
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(envs.get(OsStr::new("LANGUAGE")), Some(&Some(OsStr::new("C"))));
+        for name in ["GIT_DIFF_OPTS", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+            assert_eq!(envs.get(OsStr::new(name)), Some(&None), "{name} is taken out");
+        }
+    }
+
+    #[test]
+    fn the_pins_beat_a_repositorys_own_config() {
+        // Every pinned setting the other way round in a repository's own
+        // config: the value git goes by is still git's default.
+        let dir = std::env::temp_dir().join(format!("rift-pins-{}", crate::patch::unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(git_write(&dir, &["init", "-q"]).unwrap().ok());
+        let other = [
+            ("core.quotePath", "false"),
+            ("diff.renames", "copies"),
+            ("status.renames", "false"),
+            ("diff.ignoreSubmodules", "all"),
+            ("diff.submodule", "log"),
+            ("diff.suppressBlankEmpty", "true"),
+            ("log.showSignature", "true"),
+            ("log.showRoot", "false"),
+            ("i18n.logOutputEncoding", "ISO-8859-1"),
+            ("apply.whitespace", "fix"),
+            ("apply.ignoreWhitespace", "change"),
+        ];
+        for (key, value) in other {
+            assert!(git_write(&dir, &["config", key, value]).unwrap().ok(), "{key}");
+        }
+        let pinned: HashMap<&str, &str> =
+            PINS.iter().filter(|a| **a != "-c").map(|a| a.split_once('=').expect("key=value")).collect();
+        assert_eq!(pinned.len(), other.len(), "each pin is set the other way here");
+        for (key, value) in other {
+            let file = git(&dir, &["config", "--local", "--get", key]).unwrap();
+            assert_eq!(file.text().trim(), value, "{key} is in the repository's config");
+            let used = git(&dir, &["config", "--get", key]).unwrap();
+            assert_eq!(used.text().trim(), pinned[key], "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

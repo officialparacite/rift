@@ -11,6 +11,7 @@ own temp folder and removes it at the end.
 import json
 import os
 import pty
+import re
 import shutil
 import subprocess
 import sys
@@ -1498,9 +1499,10 @@ try:
         head, now = nums("1-20"), nums("1-9 100 110 120 11-20")
         r = pick_repo("pick-one-three", head, now)
         pick(r, ["stage", "--lines", "+11,+12"], now, nums("1-10 110 120 11-20"))
-        # With diff.interHunkContext set, git writes nearby changes as one hunk
-        # with the unchanged lines between them (3 went, 6-7 became 60, 9
-        # became 90): each change still pairs on its own.
+        # With diff.interHunkContext set, git itself writes nearby changes as
+        # one hunk with the unchanged lines between them (3 went, 6-7 became
+        # 60, 9 became 90); rift asks for hunks of their own, and each change
+        # pairs on its own.
         head, now = nums("1-12"), nums("1 2 4 5 60 8 90 10-12")
         r = pick_repo("pick-one-hunk", head, now)
         git(r, "config", "diff.interHunkContext", "3")
@@ -1889,6 +1891,239 @@ try:
         assert out["code"] == "bad_message" and "outside the folder" in out["message"], out
 
     ok("every refusal on the way in: empty, missing, a path leading out; a plain folder takes a change", check_refusals)
+
+    # ---------------------------------------------------------------- git settings
+    # Settings in a repository's own config (the person's global config can't
+    # be counted on to have them, so the repository has them), and in git's
+    # environment, that change what git writes where rift reads it. With
+    # every one of them set, rift answers exactly as with none: the same
+    # JSON, and the same files and index after a stage, a throw-away, an
+    # apply and their undos.
+    def settings_repo():
+        top = os.path.join(TMP2, "settings")
+        inner = os.path.join(top, "inner")
+        os.makedirs(inner)
+        git(inner, "init", "-q", "-b", "main", ".")
+        write(f"{inner}/i.txt", "inner\n")
+        git(inner, "add", "-A")
+        git(inner, "commit", "-qm", "inner one")
+        r = os.path.join(top, "clean", "repo")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        nums = lambda first, last, fmt="{}": "".join(fmt.format(i) + "\n" for i in range(first, last + 1))
+        write(f"{r}/f.txt", nums(1, 20))
+        write(f"{r}/g.txt", nums(1, 30, "g{}"))
+        write(f"{r}/blank.txt", "a\n\nb\n\nc\n")
+        write(f"{r}/old.txt", nums(1, 10, "old {}"))
+        write(f"{r}/src.txt", nums(1, 10, "source line {}"))
+        write(f"{r}/caf\u00e9.txt", "caf\u00e9\n")
+        write(f"{r}/dir/in.txt", "in\n")
+        write(f"{r}/ws.txt", "a\nb\nc\n")
+        write(f"{r}/ctx.txt", "x  \ny\n")
+        case_sensitive = not os.path.exists(f"{r}/F.TXT")
+        if case_sensitive:
+            write(f"{r}/ci.txt", "lower\n")
+            write(f"{r}/CI.txt", "upper\n")
+        git(r, "add", "-A")
+        # The first commit: its subject has an accent.
+        git(r, "commit", "-qm", "caf\u00e9: the first")
+        # A signed commit (an ssh key: no gpg needed) with a copy of a
+        # changed file in it.
+        write(f"{r}/src.txt", nums(1, 10, "source line {}").replace("line 5\n", "line five\n"))
+        write(f"{r}/copy.txt", nums(1, 10, "source line {}"))
+        git(r, "add", "-A")
+        signed = shutil.which("ssh-keygen") is not None
+        if signed:
+            key = os.path.join(top, "key")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+            git(r, "-c", "gpg.format=ssh", "-c", f"user.signingKey={key}.pub", "commit", "-qS", "-m", "signed, with a copy")
+        else:
+            git(r, "commit", "-qm", "signed, with a copy")
+        git(r, "-c", "protocol.file.allow=always", "submodule", "add", "-q", inner, "sub")
+        git(r, "commit", "-qm", "the submodule")
+        # What isn't committed: the submodule has a new commit and a change.
+        write(f"{r}/sub/i.txt", "inner two\n")
+        git(f"{r}/sub", "commit", "-qam", "inner two")
+        write(f"{r}/sub/i.txt", "inner dirty\n")
+        # 5 and 8 staged, 6 changed as well: three changes, a line apart.
+        write(f"{r}/f.txt", nums(1, 20).replace("\n5\n", "\nfive\n").replace("\n8\n", "\neight\n"))
+        git(r, "add", "f.txt")
+        write(f"{r}/f.txt", nums(1, 20).replace("\n5\n", "\nfive\n").replace("\n6\n", "\nsix\n").replace("\n8\n", "\neight\n"))
+        # Two changes ten lines apart: two hunks of their own even with context.
+        write(f"{r}/g.txt", nums(1, 30, "g{}").replace("g3\n", "G3\n").replace("g14\n", "G14\n"))
+        write(f"{r}/blank.txt", "a\n\nB\n\nc\n")
+        git(r, "mv", "old.txt", "new.txt")
+        write(f"{r}/new.txt", nums(1, 10, "old {}").replace("old 3\n", "new 3\n"))
+        git(r, "add", "new.txt")
+        write(f"{r}/caf\u00e9.txt", "CAF\u00c9\n")
+        write(f"{r}/dir/in.txt", "IN\n")
+        write(f"{r}/u.txt", "untracked\n")
+        if case_sensitive:
+            write(f"{r}/ci.txt", "LOWER\n")
+            write(f"{r}/CI.txt", "UPPER\n")
+        return top, r, signed, case_sensitive
+
+    def check_git_settings():
+        top, clean, signed, case_sensitive = settings_repo()
+        ext = os.path.join(top, "junk.sh")
+        write(ext, "#!/bin/sh\necho junk from an external diff\n")
+        os.chmod(ext, 0o755)
+        attrs = os.path.join(top, "attributes")
+        write(attrs, "* diff=hostile\n")
+        common = {
+            "diff.context": "9", "diff.noprefix": "true", "diff.mnemonicPrefix": "true", "diff.relative": "true",
+            "diff.external": ext, "core.attributesFile": attrs, "diff.hostile.textconv": "tr a-z A-Z",
+            "diff.hostile.command": ext, "color.ui": "always", "color.diff": "always", "color.status": "always",
+            "status.showUntrackedFiles": "no", "status.relativePaths": "false", "core.quotePath": "false",
+            "diff.suppressBlankEmpty": "true", "log.showSignature": "true", "log.showRoot": "false",
+        }
+        settings = {
+            "one": {**common, "diff.interHunkContext": "5", "diff.renames": "copies", "status.renames": "false",
+                    "diff.ignoreSubmodules": "all", "diff.submodule": "log", "i18n.logOutputEncoding": "ISO-8859-1",
+                    "apply.whitespace": "fix", "apply.ignoreWhitespace": "change"},
+            "two": {**common, "diff.interHunkContext": "9", "diff.renames": "false", "status.renames": "copies",
+                    "diff.ignoreSubmodules": "dirty", "diff.submodule": "diff", "i18n.commitEncoding": "ISO-8859-1",
+                    "apply.whitespace": "error"},
+        }
+        # git's environment: a -u that beats every -U, pathspecs taken as
+        # plain names or in any case, and messages in another language.
+        hostile_env = {**ENV, "GIT_DIFF_OPTS": "-u5", "GIT_LITERAL_PATHSPECS": "1", "GIT_ICASE_PATHSPECS": "1",
+                       "LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de"}
+        plain = os.path.join(top, "plain")
+        write(f"{plain}/a.txt", "a\n")
+        text = os.path.join(top, "reply.txt")
+        write(text, "- f.txt:6 six\n- caf\u00e9.txt:1 the accent\n- g.txt:14-14 far\n")
+        ws_msg = os.path.join(top, "ws.json")
+        write(ws_msg, json.dumps({"rift": 1, "places": [{"file": "ws.txt", "lines": [2, 2], "code": "b", "replace_with": "B  "}]}))
+        ctx_patch = os.path.join(top, "ctx.diff")
+        write(ctx_patch, "--- a/ctx.txt\n+++ b/ctx.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+Y\n")
+
+        def answer(r, args, env):
+            p = subprocess.run([BIN, *[a.replace("<R>", r) for a in args]], env=env, capture_output=True, text=True)
+            return p.returncode, p.stdout
+
+        def plainly(r, out):
+            for spelled in sorted({r, os.path.realpath(r)}, key=len, reverse=True):
+                out = out.replace(spelled, "<R>")
+            return re.sub(r"[^\"]*/rift-undo(-\d+)?/[A-Za-z0-9._-]+", "<UNDO>", out)
+
+        def state(r):
+            files = {}
+            for base, dirs, names in os.walk(r):
+                dirs[:] = [d for d in dirs if d != ".git"]
+                for n in names:
+                    p = os.path.join(base, n)
+                    with open(p, "rb") as fh:
+                        files[os.path.relpath(p, r)] = fh.read()
+            index = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=r, env=ENV, capture_output=True).stdout
+            return files, index
+
+        def copy(name, src):
+            # (Every copy's folder has the same name: a scan names the repository by it.)
+            dst = os.path.join(top, "copies", name, "repo")
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst, symlinks=True)
+            return dst
+
+        hostile = {}
+        for name, values in settings.items():
+            h = copy(f"{name}-src", clean)
+            for key, value in values.items():
+                git(h, "config", key, value)
+            hostile[name] = h
+        # The settings change what git itself writes (else this proves nothing).
+        one = hostile["one"]
+        raw = ["--no-ext-diff", "--no-textconv", "--no-color"]
+        assert git(clean, "diff", *raw, "HEAD", "-U0", "--", "f.txt").count("\n@@") == 2, "two changes, two hunks"
+        assert git(one, "diff", *raw, "HEAD", "-U0", "--", "f.txt").count("\n@@") == 1, "interHunkContext joins the changes"
+        assert " sub" not in git(one, "status", "--porcelain"), "diff.ignoreSubmodules hides the submodule"
+        assert "\\303\\251" not in git(one, "diff", *raw, "HEAD", "--", "caf\u00e9.txt"), "core.quotePath=false writes the name as it is: " + git(one, "diff", *raw, "HEAD", "--", "caf\u00e9.txt")[:300]
+        assert "\\303\\251" in git(clean, "diff", *raw, "HEAD", "--", "caf\u00e9.txt"), "else it's quoted"
+        wrong = []
+        compared = 0
+
+        def same(what, c, hs):
+            nonlocal compared
+            compared += 1
+            for name, h in hs.items():
+                if c != h:
+                    a, b = repr(c), repr(h)
+                    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                    wrong.append(f"{what} ({name}), from character {at}: clean {a[max(0, at - 80):at + 160]} | set {b[max(0, at - 80):at + 160]}")
+
+        reads = [
+            ["scan", "--root", "<R>"], ["scan", "--root", "<R>", "--source", "todo"], ["scan", "--root", "<R>", "--source", "staged"],
+            ["scan", "--root", "<R>", "--source", "show"], ["scan", "--root", "<R>", "--source", "show", "--rev", "HEAD~1"],
+            ["scan", "--root", "<R>", "--source", "show", "--rev", "HEAD~2"], ["scan", "--root", "<R>/dir"],
+            ["scan", "--root", plain], ["scan", "--root", "<R>", "--root", plain],
+            ["show", "--root", "<R>", "--path", "f.txt"], ["show", "--root", "<R>", "--path", "caf\u00e9.txt", "--lines", "1"],
+            ["places", "--root", "<R>", "--text", text], ["grep", "--root", "<R>", "--find", "e"],
+            ["grep", "--root", "<R>", "--find", "g", "--all"], ["grep", "--root", "<R>", "--find", "i", "--source", "todo"],
+            ["grep", "--root", "<R>", "--find", "line", "--all", "--source", "show", "--rev", "HEAD~1"],
+            ["patch", "--root", "<R>", "--message", ws_msg], ["patch", "--root", "<R>", "--patch", ctx_patch],
+            ["apply", "--root", "<R>", "--patch", ctx_patch, "--check"],
+        ]
+        for src in ([], ["--source", "todo"], ["--source", "staged"], ["--source", "show", "--rev", "HEAD~1"], ["--source", "show", "--rev", "HEAD~2"]):
+            listed = rift("scan", "--root", clean, *src)["roots"][0]["files"]
+            assert listed, src
+            for f in listed:
+                for more in ([], ["--context", "0"], ["--context", "9", "--no-syntax"]):
+                    reads.append(["diff", "--root", "<R>", "--path", f["path"], *src, *more])
+        assert any(a[1:5] == ["--root", "<R>", "--path", "sub"] for a in reads), "the submodule is among the files"
+        for args in reads:
+            c = answer(clean, args, ENV)
+            same(" ".join(args), (c[0], plainly(clean, c[1])),
+                 {name: (lambda o: (o[0], plainly(h, o[1])))(answer(h, args, hostile_env)) for name, h in hostile.items()})
+        steps = [
+            [["stage", "--root", "<R>", "--path", "f.txt", "--lines", "-6,+6"], ["scan", "--root", "<R>"],
+             ["diff", "--root", "<R>", "--path", "f.txt"], ["undo", "--root", "<R>", "--undo", "<UNDO>"]],
+            [["discard", "--root", "<R>", "--path", "f.txt", "--lines", "-6,+6"], ["diff", "--root", "<R>", "--path", "f.txt"],
+             ["undo", "--root", "<R>", "--undo", "<UNDO>"]],
+            [["stage", "--root", "<R>", "--path", "f.txt", "--lines", "-5,+5,-8", "--unstage"], ["scan", "--root", "<R>", "--source", "staged"],
+             ["stage", "--root", "<R>", "--path", "f.txt", "--lines", "+6", "--source", "todo"], ["scan", "--root", "<R>", "--source", "todo"]],
+            [["stage", "--root", "<R>", "--path", "g.txt", "--lines", "+14"], ["discard", "--root", "<R>", "--path", "g.txt", "--lines", "-3,+3"],
+             ["scan", "--root", "<R>"], ["undo", "--root", "<R>", "--undo", "<UNDO>"]],
+            [["stage", "--root", "<R>", "--path", "new.txt", "--lines", "-3,+3", "--unstage"], ["scan", "--root", "<R>"],
+             ["stage", "--root", "<R>", "--path", "new.txt"], ["scan", "--root", "<R>", "--source", "staged"]],
+            [["stage", "--root", "<R>", "--path", "blank.txt", "--lines", "+3"], ["diff", "--root", "<R>", "--path", "blank.txt"],
+             ["discard", "--root", "<R>", "--path", "caf\u00e9.txt"], ["discard", "--root", "<R>", "--path", "dir/in.txt", "--lines", "-1,+1"],
+             ["scan", "--root", "<R>"]],
+            [["apply", "--root", "<R>", "--message", ws_msg], ["diff", "--root", "<R>", "--path", "ws.txt"],
+             ["apply", "--root", "<R>", "--patch", "<UNDO>", "--reverse"], ["scan", "--root", "<R>"]],
+        ]
+        if case_sensitive:
+            steps.append([["discard", "--root", "<R>", "--path", "ci.txt"], ["stage", "--root", "<R>", "--path", "CI.txt"], ["scan", "--root", "<R>"]])
+        for k, seq in enumerate(steps):
+            runs = {}
+            for name, src in [("clean", clean), *hostile.items()]:
+                r = copy(f"{name}-{k}", src)
+                env = ENV if name == "clean" else hostile_env
+                outs, undo = [], None
+                for step in seq:
+                    args = [(undo or "/no/undo/came") if a == "<UNDO>" else a for a in step]
+                    code, out = answer(r, args, env)
+                    try:
+                        undo = json.loads(out).get("undo") or undo
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+                    outs.append((code, plainly(r, out)))
+                runs[name] = (outs, state(r))
+            for i, step in enumerate(seq):
+                same(" ".join(step), runs["clean"][0][i], {name: runs[name][0][i] for name in hostile})
+            same(f"the files and the index after {' then '.join(s[0] for s in seq)}", runs["clean"][1], {name: runs[name][1] for name in hostile})
+        assert not wrong, f"{len(wrong)} answers differ from the clean config's ({compared} compared, each with both sets of settings):\n    " + "\n    ".join(wrong[:12])
+        # The run proved what it says only if it saw each thing the settings change.
+        scans = {s: one_root("--root", clean, *s) for s in (("--source", "show", "--rev", "HEAD~1"), ("--source", "show", "--rev", "HEAD~2"))}
+        assert by_path(scans[("--source", "show", "--rev", "HEAD~2")])["f.txt"]["status"] == "A", "the first commit's files show"
+        assert scans[("--source", "show", "--rev", "HEAD~2")]["commit"]["subject"] == "caf\u00e9: the first"
+        assert by_path(scans[("--source", "show", "--rev", "HEAD~1")])["copy.txt"]["old_path"] is None, "a copy is a new file"
+        d = rift("diff", "--root", clean, "--path", "blank.txt")
+        assert [(l["kind"], l["old"], l["new"]) for h in d["hunks"] for l in h["lines"]][:3] == [(" ", 1, 1), (" ", 2, 2), ("-", 3, None)], d["hunks"]
+        print(f"    ({compared} answers and states compared; signed commit: {'yes' if signed else 'no, ssh-keygen missing'}; "
+              f"names in another case: {'yes' if case_sensitive else 'no, the folder ignores case'})")
+
+    ok("git settings in a repository's config and git's environment change nothing rift answers: scan, diff, show, places, grep, patch and apply, stage and discard --lines and their undos, exactly as with none", check_git_settings)
 
 finally:
     shutil.rmtree(TMP2, ignore_errors=True)

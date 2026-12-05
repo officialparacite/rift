@@ -495,8 +495,9 @@ def mutating(old, new, src_repo, what, steps, tmp):
 # ---------------------------------------------------------------- line picks inside a change
 
 # The diff options rift reads with (review.rs DIFF): no context, so each hunk
-# is one change.
-U0 = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"]
+# is one change, and nearby changes in hunks of their own whatever a
+# repository's diff.interHunkContext says.
+U0 = ["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"]
 
 
 def u0_hunks(diff):
@@ -683,8 +684,10 @@ PICK_REPOS = [
     ("one-three", nums("1-20"), None, nums("1-9 100 110 120 11-20"), {}),
     # Two changes: picks that take one whole and none of the other split nothing.
     ("two-changes", nums("1-20"), None, nums("1-3 40 5-9 100 110 12-20"), {}),
-    # Nearby changes in one hunk, unchanged lines between them, as git writes
-    # them with diff.interHunkContext set: 3 went, 6-7 became 60, 9 became 90.
+    # Nearby changes with diff.interHunkContext set in the repository: git's
+    # own -U0 diff writes them as one hunk with the unchanged lines between
+    # them (b090310 reads that), rift asks for hunks of their own: 3 went,
+    # 6-7 became 60, 9 became 90.
     ("one-hunk", nums("1-12"), None, nums("1 2 4 5 60 8 90 10-12"), {"diff.interHunkContext": "3"}),
     # The last line had no newline (git's note sits between the runs).
     ("open-end", b"1\n2\n3\n4", None, b"1\n2\n30\n40\n50\n", {}),

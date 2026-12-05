@@ -253,7 +253,13 @@ pub fn new_to_old(hunks: &[Raw], n: u32) -> u32 {
 
 // ---------------------------------------------------------------- what's reviewed
 
-const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--src-prefix=a/", "--dst-prefix=b/"];
+/// How the three are read: no colours, git's own diff of the lines as they
+/// are (no external tool, no textconv filter), no context, and nearby
+/// changes as hunks of their own: `diff.interHunkContext` would join them,
+/// with the unchanged lines between them, which a hunk's span would count
+/// as changed.
+const DIFF: &[&str] =
+    &["--no-color", "--no-ext-diff", "--no-textconv", "-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"];
 
 /// The `git diff` that reads one of the three: C (the last commit against the
 /// files), A (the last commit against the index) or B (the index against
@@ -1219,6 +1225,31 @@ mod tests {
         assert_eq!(f.hunks.len(), 2);
         assert_eq!(f.hunks[1].old_start, 5, "an insertion after line 4 goes before line 5");
         assert_eq!(f.hunks[0].lines[0], RawLine { kind: b'-', old: Some(2), new: None, text: b"b".to_vec(), last: false });
+    }
+
+    #[test]
+    fn nearby_changes_stay_hunks_of_their_own_whatever_the_config_says() {
+        // 20 lines, 5 and 8 changed, and diff.interHunkContext set in the
+        // repository: git would write one hunk with 6 and 7 in it, and the
+        // hunk's span would count them as changed.
+        let dir = std::env::temp_dir().join(format!("rift-hunks-{}", crate::patch::unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| assert!(git_write(&dir, args).unwrap().ok(), "{args:?}");
+        let lines = |changed: &[u32]| (1..=20).map(|i| if changed.contains(&i) { format!("x{i}\n") } else { format!("{i}\n") }).collect::<String>();
+        run(&["init", "-q"]);
+        run(&["config", "diff.interHunkContext", "5"]);
+        std::fs::write(dir.join("f.txt"), lines(&[])).unwrap();
+        run(&["add", "f.txt"]);
+        std::fs::write(dir.join("f.txt"), lines(&[5, 8])).unwrap();
+        let args = diff_args("B", "HEAD", &[]);
+        assert!(args.contains(&"-U0".to_string()) && args.contains(&"--inter-hunk-context=0".to_string()), "{args:?}");
+        let out = git(&dir, &args).unwrap();
+        let f = &read(&out.out)["f.txt"];
+        assert_eq!((&f.del, &f.add, f.hunks.len()), (&Ranges(vec![(5, 1), (8, 1)]), &Ranges(vec![(5, 1), (8, 1)]), 2));
+        for which in ["C", "A"] {
+            assert!(diff_args(which, "HEAD", &[]).contains(&"--inter-hunk-context=0".to_string()), "{which}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
