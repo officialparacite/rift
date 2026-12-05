@@ -2697,6 +2697,468 @@ try:
 finally:
     shutil.rmtree(TMP2, ignore_errors=True)
 
+
+# ---- Part three: older gits ---------------------------------------------------------
+# rift works with git 2.17 and newer (OLDEST: run.rs's line), and answers on
+# each of them exactly as on the newest: where an older git lacks an option rift
+# uses, rift gets the same answer without it. RIFT_OLD_GITS names real older
+# gits to check with (git programs, ':' between them: tests/oldgit.sh builds
+# some). Without it a stand-in plays an older git on top of this one: rev-parse
+# as before 2.31 (no --path-format) and 2.25 (nothing printed where there is no
+# work tree), the diffs that compare the index as before 2.19 (a file added
+# with -N is in it), and a commit's time in UTC as before 2.45 (+00:00) -- the
+# ways the gits rift supports answer differently, each of them one option or
+# one line of git's own answer.
+OLDEST = (2, 17)
+OLD_GITS = [os.path.abspath(g) for g in os.environ.get("RIFT_OLD_GITS", "").split(os.pathsep) if g]
+TMP3 = os.path.realpath(tempfile.mkdtemp(prefix="rift-e2e3."))
+try:
+    HOME3 = os.path.join(TMP3, "home")
+    os.makedirs(HOME3)
+    # The git everything else here runs: the stand-ins pass their work to it
+    # (on macOS the one behind Apple's /usr/bin/git stub, as rift runs it).
+    REAL_GIT = shutil.which("git", path=ENV.get("PATH"))
+    if sys.platform == "darwin" and REAL_GIT == "/usr/bin/git":
+        found = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True).stdout.strip()
+        REAL_GIT = found if found and os.path.exists(found) else REAL_GIT
+
+    def version_of(g):
+        """(major, minor) and the version as G writes it."""
+        said = subprocess.run([g, "--version"], capture_output=True, text=True).stdout.strip()
+        m = re.match(r"git version (\d+)\.(\d+)", said)
+        return (int(m.group(1)), int(m.group(2))), said.split()[2]
+
+    def git_env(gits=None, **more):
+        """rift's environment with GITS (a folder holding a git) first on
+        PATH, and no config of the person's: older gits read neither
+        GIT_CONFIG_GLOBAL nor GIT_CONFIG_SYSTEM (2.32), so HOME is a folder
+        of its own and GIT_CONFIG_NOSYSTEM says no system config."""
+        env = {**ENV, "HOME": HOME3, "XDG_CONFIG_HOME": os.path.join(HOME3, ".config"), "GIT_CONFIG_NOSYSTEM": "1", **more}
+        if gits:
+            env["PATH"] = gits + os.pathsep + ENV.get("PATH", "")
+        return env
+
+    def stand_in(name, script):
+        """A folder with a program called git in it: SCRIPT, run by this Python."""
+        d = os.path.join(TMP3, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "git"), "w") as fh:
+            fh.write(f"#!{sys.executable}\n" + script)
+        os.chmod(os.path.join(d, "git"), 0o755)
+        return d
+
+    # Where a git's own arguments start (after -c pairs and options like
+    # --no-optional-locks), in a stand-in.
+    WORD = '''
+def word(args):
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--version":
+        i += 2 if args[i] == "-c" else 1
+    return i
+'''
+    # A git too old for rift: it says 2.14.6, writes every call down, and
+    # does the rest as this git.
+    TOO_OLD = '''import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["RIFT_TEST_GIT_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if "--version" in args:
+    print("git version 2.14.6")
+    sys.exit(0)
+os.execv(os.environ["RIFT_TEST_REAL_GIT"], [os.environ["RIFT_TEST_REAL_GIT"], *args])
+'''
+    # An older git, in the ways rift could tell.
+    OLDER = '''import os, re, subprocess, sys
+REAL = os.environ["RIFT_TEST_REAL_GIT"]
+args = sys.argv[1:]
+''' + WORD + '''
+i = word(args)
+if i < len(args) and args[i] == "--version":
+    print("git version 2.18.0")
+    sys.exit(0)
+pre, sub, rest = args[:i], (args[i] if i < len(args) else ""), args[i + 1:]
+
+def real(more):
+    return subprocess.run([REAL, *pre, *more], capture_output=True)
+
+if sub == "rev-parse" and "--path-format=absolute" in rest:
+    # Before 2.31 an option rev-parse doesn't know comes back as a line; before
+    # 2.25 --show-toplevel prints nothing where there is no work tree.
+    setup = real(["rev-parse", "--git-dir"])
+    if setup.returncode != 0:
+        sys.stderr.buffer.write(setup.stderr)
+        sys.exit(setup.returncode)
+    out = b""
+    for a in rest:
+        if a == "--path-format=absolute":
+            out += a.encode() + b"\\n"
+            continue
+        r = real(["rev-parse", a])
+        if r.returncode != 0 and b"must be run in a work tree" in r.stderr:
+            continue
+        if r.returncode != 0:
+            sys.stderr.buffer.write(r.stderr)
+            sys.exit(r.returncode)
+        out += r.stdout
+    sys.stdout.buffer.write(out)
+    sys.exit(0)
+if sub == "diff" and "--ita-invisible-in-index" not in rest:
+    # Before 2.19 a file added with -N is in the index, as an empty one, in
+    # the diffs that compare the index (not in one from a commit to the files).
+    upto = rest[:rest.index("--")] if "--" in rest else rest
+    tree = any(a == "HEAD" or re.fullmatch(r"[0-9a-f]{40}", a) for a in upto)
+    if "--cached" in upto or not tree:
+        rest = ["--ita-visible-in-index", *rest]
+if sub == "show" and any("%aI" in a for a in rest):
+    # Before 2.45 a strict ISO time in UTC ends +00:00, not Z.
+    r = real([sub, *rest])
+    sys.stdout.buffer.write(re.sub(rb"(T\\d\\d:\\d\\d:\\d\\d)Z(?=\\x00)", rb"\\1+00:00", r.stdout))
+    sys.stderr.buffer.write(r.stderr)
+    sys.exit(r.returncode)
+os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
+'''
+    too_old_gits = [g for g in OLD_GITS if version_of(g)[0] < OLDEST]
+    older_gits = [g for g in OLD_GITS if version_of(g)[0] >= OLDEST]
+    print(f"    (older gits: {', '.join(version_of(g)[1] for g in OLD_GITS) or 'none given: RIFT_OLD_GITS; the stand-ins play them'})")
+
+    def older_repos(g, top):
+        """Repositories made by the git G, with commands every git rift
+        supports has: every kind of change (a file added with -N among them),
+        a merge, commits in UTC, a linked worktree, a repository whose git
+        dir is elsewhere (a .git file names it) and one whose .git is a link,
+        a bare one, and a plain folder."""
+        env = {**git_env(), "GIT_AUTHOR_DATE": "2026-01-02T03:04:05+0000", "GIT_COMMITTER_DATE": "2026-01-02T03:04:05+0000"}
+
+        def run(cwd, *args):
+            r = subprocess.run([g, *args], cwd=cwd, env=env, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"{g} {' '.join(args)}: {r.stderr.strip()}")
+            return r.stdout
+
+        nums = lambda first, last: "".join(f"{i}\n" for i in range(first, last + 1))
+        R = {k: os.path.join(top, v) for k, v in {"main": "main", "sub": "main/sub", "wt": "wt", "sep": "sep", "sep_in": "sep/in",
+                                                  "linked": "linked", "linked_in": "linked/in", "dotgit": "main/.git",
+                                                  "bare": "bare.git", "plain": "plain"}.items()}
+        m = R["main"]
+        os.makedirs(m)
+        run(m, "init", "-q")
+        run(m, "symbolic-ref", "HEAD", "refs/heads/main")
+        write(f"{m}/a.txt", nums(1, 20))
+        write(f"{m}/sub/b.txt", "b\n")
+        write(f"{m}/moved.txt", "same\ntext\nhere\n")
+        write(f"{m}/gone.txt", "going\n")
+        write(f"{m}/keep.txt", "keep\n")
+        write(f"{m}/old-name.txt", nums(1, 10))
+        write(f"{m}/x.sh", "echo x\n")
+        os.chmod(f"{m}/x.sh", 0o755)
+        run(m, "add", "-A")
+        run(m, "commit", "-qm", "one")
+        run(m, "checkout", "-q", "-b", "side")
+        write(f"{m}/a.txt", nums(1, 20).replace("\n3\n", "\nthree\n"))
+        write(f"{m}/side.txt", "from the side\n")
+        run(m, "add", "-A")
+        run(m, "commit", "-qm", "side")
+        run(m, "checkout", "-q", "main")
+        write(f"{m}/a.txt", nums(1, 20).replace("\n18\n", "\neighteen\n"))
+        run(m, "commit", "-qam", "main")
+        run(m, "merge", "-q", "--no-ff", "side", "-m", "merge side")
+        # What isn't committed.
+        write(f"{m}/a.txt", nums(1, 20).replace("\n3\n", "\nthree\n").replace("\n5\n", "\nfive\n").replace("\n8\n", "\neight\n").replace("\n18\n", "\neighteen\n"))
+        write(f"{m}/keep.txt", "keep\nstaged\n")
+        run(m, "add", "keep.txt")
+        write(f"{m}/keep.txt", "keep\nstaged\nnot yet\n")
+        run(m, "mv", "moved.txt", "renamed.txt")
+        os.remove(f"{m}/gone.txt")
+        write(f"{m}/new.txt", "new\n")
+        write(f"{m}/ita.txt", "i\nj\n")
+        write(f"{m}/ita.sh", "echo ita\n")
+        os.chmod(f"{m}/ita.sh", 0o755)
+        run(m, "add", "-N", "ita.txt", "ita.sh")
+        # Moved in the work tree, the new name added with -N: a rename in the
+        # status (git 2.15 and 2.16 before 2.16.3 named only the old name).
+        os.rename(f"{m}/old-name.txt", f"{m}/new-name.txt")
+        run(m, "add", "-N", "new-name.txt")
+        write(f"{m}/sub/b.txt", "b\nmore b\n")
+        # A linked worktree, with a change of its own.
+        run(m, "worktree", "add", "--detach", R["wt"], "HEAD~1")
+        write(f"{R['wt']}/a.txt", nums(1, 21))
+        # A repository whose git dir is elsewhere, and one whose .git is a link.
+        os.makedirs(os.path.join(top, "store"))
+        run(top, "init", "-q", f"--separate-git-dir={os.path.join(top, 'store', 'sep.git')}", R["sep"])
+        run(top, "init", "-q", "--bare", os.path.join(top, "store", "elsewhere.git"))
+        run(os.path.join(top, "store", "elsewhere.git"), "config", "core.bare", "false")
+        os.makedirs(R["linked"])
+        os.symlink(os.path.join("..", "store", "elsewhere.git"), os.path.join(R["linked"], ".git"))
+        for k in ("sep", "linked"):
+            r = R[k]
+            run(r, "symbolic-ref", "HEAD", "refs/heads/main")
+            write(f"{r}/in/s.txt", nums(1, 4))
+            run(r, "add", "-A")
+            run(r, "commit", "-qm", f"{k} one")
+            write(f"{r}/in/s.txt", nums(1, 4).replace("2\n", "two\n"))
+        run(top, "init", "-q", "--bare", R["bare"])
+        write(f"{R['plain']}/p.txt", "plain\n")
+        return R
+
+    def older_runs(top, R):
+        """The reads (RIFT ARGS with <K> for R's folders) and the sequences
+        of commands on copies of TOP."""
+        k = lambda name: f"<{name}>"
+        text = os.path.join(top, "reply.txt")
+        write(text, "- a.txt:5 five\n- in/s.txt:2 two\n- renamed.txt:1 moved\n")
+        m = os.path.join(top, "m.json")
+        write(m, json.dumps({"rift": 1, "places": [{"file": "a.txt", "lines": [8, 8], "code": "eight", "replace_with": "EIGHT"}]}))
+        p = os.path.join(top, "p.diff")
+        write(p, "--- a/keep.txt\n+++ b/keep.txt\n@@ -1 +1 @@\n-keep\n+kept\n")
+        reads = [["scan", "--root", k(name)] for name in ("main", "sub", "wt", "sep", "sep_in", "linked", "linked_in", "dotgit", "plain")]
+        reads.append(["scan", *[a for name in ("main", "sub", "wt", "sep", "linked", "plain") for a in ("--root", k(name))]])
+        sources = [[], ["--source", "todo"], ["--source", "staged"], ["--source", "show"], ["--source", "show", "--rev", "HEAD~1"],
+                   ["--source", "show", "--rev", "HEAD^2"], ["--source", "show", "--rev", "HEAD~9"]]
+        reads += [["scan", "--root", k("main"), *src] for src in sources[1:]]
+        files = ["a.txt", "keep.txt", "renamed.txt", "gone.txt", "new.txt", "ita.txt", "ita.sh", "new-name.txt", "sub/b.txt", "side.txt"]
+        for src in sources[:6]:
+            reads += [["diff", "--root", k("main"), "--path", f, *src] for f in files]
+        reads += [["diff", "--root", k("sub"), "--path", "sub/b.txt", "--no-syntax"], ["diff", "--root", k("wt"), "--path", "a.txt"],
+                  ["diff", "--root", k("sep_in"), "--path", "in/s.txt"], ["diff", "--root", k("linked"), "--path", "in/s.txt", "--source", "todo"]]
+        for src in sources[:5]:
+            reads += [["grep", "--root", k("main"), "--find", "e", *src], ["grep", "--root", k("main"), "--find", "i", "--all", *src]]
+        reads += [["show", "--root", k("sub"), "--path", "a.txt", "--lines", "4-6"], ["places", "--root", k("main"), "--root", k("sep"), "--text", text],
+                  ["patch", "--root", k("main"), "--message", m], ["apply", "--root", k("main"), "--message", m, "--check"],
+                  ["propose", "--root", k("main"), "--patch", p, "--from", "me"], ["apply", "--root", k("plain"), "--patch", p, "--check"]]
+        steps = [
+            [["stage", "--root", k("main"), "--path", "a.txt", "--lines", "-5,+5"], ["scan", "--root", k("main")],
+             ["undo", "--root", k("main"), "--undo", "<UNDO>"], ["scan", "--root", k("main"), "--source", "staged"]],
+            [["stage", "--root", k("main"), "--path", "ita.txt", "--lines", "+1"], ["diff", "--root", k("main"), "--path", "ita.txt", "--source", "staged"],
+             ["scan", "--root", k("main"), "--source", "todo"], ["undo", "--root", k("main"), "--undo", "<UNDO>"]],
+            [["discard", "--root", k("main"), "--path", "ita.sh"], ["scan", "--root", k("main")], ["undo", "--root", k("main"), "--undo", "<UNDO>"],
+             ["scan", "--root", k("main")]],
+            [["discard", "--root", k("main"), "--path", "a.txt", "--lines", "-8,+8"], ["diff", "--root", k("main"), "--path", "a.txt"],
+             ["undo", "--root", k("main"), "--undo", "<UNDO>"]],
+            [["stage", "--root", k("main"), "--path", "renamed.txt", "--unstage"], ["scan", "--root", k("main")],
+             ["stage", "--root", k("main"), "--path", "keep.txt", "--lines", "+2", "--unstage"], ["scan", "--root", k("main"), "--source", "todo"],
+             ["undo", "--root", k("main"), "--undo", "<UNDO>"]],
+            [["stage", "--root", k("main"), "--path", "gone.txt", "--path", "new.txt", "--path", "keep.txt", "--path", "ita.sh"],
+             ["scan", "--root", k("main"), "--source", "staged"], ["undo", "--root", k("main"), "--undo", "<UNDO>"]],
+            [["apply", "--root", k("main"), "--message", m], ["scan", "--root", k("main")], ["apply", "--root", k("main"), "--patch", "<UNDO>", "--reverse"]],
+            [["stage", "--root", k("main"), "--path", "new-name.txt"], ["scan", "--root", k("main"), "--source", "staged"],
+             ["undo", "--root", k("main"), "--undo", "<UNDO>"], ["stage", "--root", k("main"), "--path", "new-name.txt", "--lines", "+2"],
+             ["diff", "--root", k("main"), "--path", "new-name.txt", "--source", "staged"]],
+            [["stage", "--root", k("linked_in"), "--path", "in/s.txt", "--lines", "-2,+2"], ["scan", "--root", k("linked"), "--source", "staged"],
+             ["discard", "--root", k("linked"), "--path", "in/s.txt"], ["undo", "--root", k("linked"), "--undo", "<UNDO>"]],
+        ]
+        return reads, steps
+
+    def tree_of(d):
+        out = {}
+        for base, dirs, names in os.walk(d):
+            dirs[:] = [x for x in dirs if x != ".git"]
+            for n in names:
+                path = os.path.join(base, n)
+                out[os.path.relpath(path, d)] = os.readlink(path) if os.path.islink(path) else open(path, "rb").read()
+        return out
+
+    def older_state(top, R):
+        """main's and linked's files and index entries, as this git reads them."""
+        return {name: (tree_of(R[name]), subprocess.run(["git", "ls-files", "-s", "-z"], cwd=R[name], env=ENV, capture_output=True).stdout)
+                for name in ("main", "linked")}
+
+    def answers_with(env, top, R, reads, steps, label):
+        """Every read, then each sequence on a fresh copy of TOP: the
+        answers (TOP's spellings and undo files written plainly) and the
+        states after."""
+        def plainly(text, t):
+            for spelled in sorted({t, os.path.realpath(t)}, key=len, reverse=True):
+                text = text.replace(spelled, "<TOP>")
+            return re.sub(r"[^\"]*/rift-undo(-\d+)?/[A-Za-z0-9._-]+", "<UNDO>", text)
+
+        def one(args, t, rr, undo=None):
+            args = [(undo or "/no/undo/came") if a == "<UNDO>" else a for a in args]
+            for name, path in rr.items():
+                args = [a.replace(f"<{name}>", path) for a in args]
+            res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+            return res.returncode, res.stdout
+
+        got = [(code, plainly(out, top)) for code, out in (one(a, top, R) for a in reads)]
+        after = []
+        for n, seq in enumerate(steps):
+            t = os.path.join(TMP3, "copies", f"{label}-{n}")
+            shutil.copytree(top, t, symlinks=True)
+            rr = {name: path.replace(top, t, 1) for name, path in R.items()}
+            undo = None
+            for a in seq:
+                code, out = one(a, t, rr, undo)
+                got.append((code, plainly(out, t)))
+                try:
+                    undo = json.loads(out).get("undo") or undo
+                except (json.JSONDecodeError, AttributeError):
+                    pass
+            after.append(older_state(t, rr))
+            shutil.rmtree(t)
+        return got, after
+
+    def check_too_old():
+        """A git older than OLDEST is refused, once per run, saying both
+        versions: every command that runs git answers old_git, nothing is
+        written, and what needs no git still answers."""
+        log = os.path.join(TMP3, "too-old.log")
+        r = os.path.join(TMP3, "too-old", "repo")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/a.txt", "one\ntwo\n")
+        write(f"{r}/sub/b.txt", "b\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "one")
+        write(f"{r}/a.txt", "one\nTWO\n")
+        write(f"{r}/sub/b.txt", "b\nmore\n")
+        git(r, "add", "sub/b.txt")
+        write(f"{r}/new.txt", "new\n")
+        m = os.path.join(TMP3, "too-old", "m.json")
+        write(m, json.dumps({"rift": 1, "places": [{"file": "a.txt", "lines": [1, 1], "code": "one", "replace_with": "ONE"}]}))
+        text = os.path.join(TMP3, "too-old", "reply.txt")
+        write(text, "a.txt:1\n")
+        undo = rift("stage", "--root", r, "--path", "new.txt")["undo"]
+        git(r, "reset", "-q", "--", "new.txt")
+        before = (tree_of(r), git(r, "ls-files", "-s"), open(f"{r}/.git/index", "rb").read())
+        cmds = [["scan", "--root", r, "--root", f"{r}/sub", "--root", os.path.join(TMP3, "nope")], ["scan", "--root", r, "--source", "show"],
+                ["diff", "--root", r, "--path", "a.txt"], ["stage", "--root", r, "--path", "a.txt"], ["stage", "--root", r, "--path", "a.txt", "--lines", "+2"],
+                ["stage", "--root", r, "--path", "sub/b.txt", "--unstage"], ["discard", "--root", r, "--path", "a.txt"],
+                ["discard", "--root", r, "--path", "a.txt", "--lines", "-2,+2"], ["discard", "--root", r, "--path", "new.txt"], ["undo", "--root", r, "--undo", undo],
+                ["patch", "--root", r, "--message", m], ["apply", "--root", r, "--message", m], ["apply", "--root", r, "--message", m, "--check"],
+                ["propose", "--root", r, "--message", m, "--from", "me"], ["show", "--root", r, "--path", "a.txt"], ["places", "--root", r, "--text", text],
+                ["grep", "--root", r, "--find", "TWO"], ["apply", "--root", os.path.join(TMP3, "too-old"), "--message", m]]
+        sets = [(stand_in("too-old-git", TOO_OLD), "2.14.6", True)] + [(os.path.dirname(g), version_of(g)[1], False) for g in too_old_gits]
+        for gits, said, logged in sets:
+            open(log, "w").close()
+            env = git_env(gits, RIFT_TEST_GIT_LOG=log, RIFT_TEST_REAL_GIT=REAL_GIT)
+            for args in cmds:
+                res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+                out = json.loads(res.stdout)
+                assert res.returncode == 1 and out.get("kind") == "error" and out.get("code") == "old_git", (said, args, out)
+                assert out["message"] == f"rift needs git {OLDEST[0]}.{OLDEST[1]} or newer; this machine has git {said}", out
+                assert f"is git {said}" in out["help"] and "/git is" in out["help"], out
+            assert (tree_of(r), git(r, "ls-files", "-s"), open(f"{r}/.git/index", "rb").read()) == before, f"git {said} changed the repository"
+            if logged:
+                calls = [json.loads(line) for line in open(log)]
+                asked = [c for c in calls if "--version" in c]
+                assert len(asked) == len(cmds), f"{len(asked)} version checks in {len(cmds)} runs"
+                writes = [c for c in calls if "--no-optional-locks" not in c and "--version" not in c]
+                assert not writes, f"ran git that writes: {writes[:3]}"
+            # What needs no git still answers (--help: its text, then its JSON).
+            for args in (["version"], ["check", "--message", m], ["--help"]):
+                res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+                last = json.loads(res.stdout.strip().splitlines()[-1])
+                assert res.returncode == 0 and last["kind"] in ("version", "check", "help"), (args, res.stdout[-200:])
+        print(f"    (refused: {', '.join(s for _, s, _ in sets)})")
+
+    ok(f"a git older than {OLDEST[0]}.{OLDEST[1]} is refused, its version asked once per run: every command that runs git answers old_git with both versions and the git's path, before anything is written; check, version and --help still answer", check_too_old)
+
+    def check_older_gits_alike():
+        """On every older git rift supports (and the stand-in for one), every
+        answer and every change is the one this git gives, byte for byte, on
+        repositories that git made: where each repository is and its name
+        (from a folder inside it, a linked worktree, a git dir elsewhere, a
+        .git that is a link), a file added with -N, a merge, a commit's time
+        in UTC, a .git folder as the root. A bare repository is refused by
+        both, in each git's own words."""
+        sets = [("stand-in", stand_in("older-git", OLDER), REAL_GIT)] + [(f"git-{version_of(g)[1]}", os.path.dirname(g), g) for g in older_gits]
+
+        def compare(item):
+            label, gits, maker = item
+            top = os.path.join(TMP3, label)
+            os.makedirs(top)
+            R = older_repos(maker, top)
+            reads, steps = older_runs(top, R)
+            env = git_env(gits, RIFT_TEST_REAL_GIT=REAL_GIT)
+            this = answers_with(git_env(), top, R, reads, steps, f"{label}-this")
+            older = answers_with(env, top, R, reads, steps, f"{label}-older")
+            # A bare repository: refused by both, each in its own words.
+            bare = [json.loads(subprocess.run([BIN, "scan", "--root", R["bare"]], env=e, capture_output=True, text=True).stdout)["roots"][0]["error"]
+                    for e in (git_env(), env)]
+            return label, reads, steps, this, older, bare
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+            results = list(pool.map(compare, sets))
+        wrong, count = [], 0
+        for label, reads, steps, this, older, bare in results:
+            labels = [" ".join(a) for a in reads] + [" ".join(a) for seq in steps for a in seq]
+            for what, w, g in zip(labels, this[0], older[0]):
+                count += 1
+                if w != g:
+                    at = next((i for i, (x, y) in enumerate(zip(repr(w), repr(g))) if x != y), 0)
+                    wrong.append(f"{label}: rift {what}: from character {at}: this git {repr(w)[max(0, at - 60):at + 100]} | older {repr(g)[max(0, at - 60):at + 100]}")
+            for n, (w, g) in enumerate(zip(this[1], older[1])):
+                if w != g:
+                    wrong.append(f"{label}: the files or the index after sequence {n + 1} ({' then '.join(s[0] for s in steps[n])})")
+            for e in bare:
+                assert e["code"] == "git_failed" and ("must be run in a work tree" in e["message"] or "cannot use bare repository" in e["message"]), (label, e)
+            # What the answers say is right, not only alike: each repository
+            # by its own name, the -N files not reviewed, the move a rename,
+            # the commit's time in UTC, the .git folder refused.
+            scan = json.loads(this[0][reads.index(["scan", *[a for n in ("main", "sub", "wt", "sep", "linked", "plain") for a in ("--root", f"<{n}>")]])][1])
+            names = [(r["repo"] or {}).get("name") for r in scan["roots"]]
+            # (The linked one's name is its git dir's, where its .git leads.)
+            assert names == ["main", "main", "main", "sep", "elsewhere", None], (label, names)
+            staged = json.loads(this[0][reads.index(["scan", "--root", "<main>", "--source", "staged"])][1])["roots"][0]["files"]
+            assert sorted(f["path"] for f in staged) == ["keep.txt", "renamed.txt"], (label, staged)
+            listed = json.loads(this[0][reads.index(["scan", "--root", "<main>"])][1])["roots"][0]["files"]
+            moved = [(f["path"], f["status"], f["old_path"], f["staged"]) for f in listed if f["path"].endswith("-name.txt")]
+            assert moved == [("new-name.txt", "R", "old-name.txt", False)], (label, moved)
+            when = json.loads(this[0][reads.index(["scan", "--root", "<main>", "--source", "show"])][1])["roots"][0]["commit"]["when"]
+            assert when == "2026-01-02T03:04:05Z", (label, when)
+            dotgit = json.loads(this[0][reads.index(["scan", "--root", "<dotgit>"])][1])["roots"][0]["error"]
+            assert dotgit["code"] == "git_failed" and "must be run in a work tree" in dotgit["message"], (label, dotgit)
+        assert not wrong, f"{len(wrong)} differ:\n    " + "\n    ".join(wrong[:12])
+        print(f"    ({len(results)} gits: {', '.join(r[0] for r in results)}; {count // len(results)} answers and {len(results[0][2])} sequences each, against this git's)")
+
+    ok("on every older git rift supports, and a stand-in for one, every answer and every change is this git's own, byte for byte: each repository's name and top from a folder in it, a linked worktree, a git dir elsewhere and a .git that is a link; a file added with -N never reviewed; a merge; a commit's time in UTC; a .git folder refused", check_older_gits_alike)
+
+    def check_older_gits_run_nothing_else():
+        """With a real older git: rift's reads start no program of git's (git
+        2.16 to 2.35 take core.fsmonitor as a hook's path, and would run one
+        called false on every read), and a GIT_INTERNAL_SUPER_PREFIX left in
+        rift's environment (which git before 2.40 lists as a repository's own,
+        and refuses most commands with) changes nothing."""
+        if not older_gits:
+            print("    (no older git given: RIFT_OLD_GITS; nothing a stand-in can show)")
+            return
+        r = os.path.join(TMP3, "quiet")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/a.txt", "one\ntwo\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "one")
+        write(f"{r}/a.txt", "one\nTWO\n")
+        write(f"{r}/b.txt", "b\n")
+        hooked = 0
+        for g in older_gits:
+            (major_minor, said) = version_of(g)
+            trace = os.path.join(TMP3, f"trace-{said}.log")
+            env = git_env(os.path.dirname(g), GIT_TRACE=trace)
+            # This git itself would run a hook named false.
+            if (2, 16) <= major_minor < (2, 36):
+                subprocess.run([g, "-c", "core.fsmonitor=false", "status"], cwd=r, env=env, capture_output=True)
+                assert re.search(r"run_command:.*\bfalse\b", open(trace).read()), f"git {said} runs no hook named false?"
+                hooked += 1
+            open(trace, "w").close()
+            for args in (["scan", "--root", r], ["diff", "--root", r, "--path", "a.txt"], ["grep", "--root", r, "--find", "TWO"],
+                         ["scan", "--root", r, "--source", "todo"]):
+                res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+                assert res.returncode == 0, (said, args, res.stdout[:300])
+            started = [line for line in open(trace) if "run_command" in line]
+            assert not started, f"git {said}: {started[:2]}"
+            # GIT_INTERNAL_SUPER_PREFIX: the same answers as without it.
+            plain = git_env(os.path.dirname(g))
+            for args in (["scan", "--root", r], ["diff", "--root", r, "--path", "a.txt"], ["show", "--root", r, "--path", "a.txt"]):
+                want = subprocess.run([BIN, *args], env=plain, capture_output=True, text=True)
+                got = subprocess.run([BIN, *args], env={**plain, "GIT_INTERNAL_SUPER_PREFIX": "sub/"}, capture_output=True, text=True)
+                assert (got.returncode, got.stdout) == (want.returncode, want.stdout) and want.returncode == 0, (said, args, got.stdout[:300])
+        print(f"    ({len(older_gits)} gits, {hooked} of them with core.fsmonitor as a hook's path)")
+
+    ok("with a real older git: reads start no program of git's (core.fsmonitor is a hook's path in git 2.16 to 2.35), and a GIT_INTERNAL_SUPER_PREFIX in rift's environment (gits before 2.40 refuse most commands with one) changes nothing", check_older_gits_run_nothing_else)
+
+finally:
+    shutil.rmtree(TMP3, ignore_errors=True)
+
 if failed:
     print(f"\n{len(failed)} of {checks} checks failed:")
     for f in failed:
