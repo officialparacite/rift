@@ -73,9 +73,21 @@ pub struct Commit {
     /// Its first parent; None for a repository's first commit.
     pub parent: Option<String>,
     /// How many parents it has: none for a repository's first commit, one
-    /// for most, two or more for a merge.
+    /// for most, two or more for a merge (whose change is read against its
+    /// first parent: `FIRST_PARENT`).
     pub parents: usize,
 }
+
+/// How a commit's change is read: against its first parent. A commit that
+/// isn't a merge has only that one, so nothing changes for it; a merge would
+/// otherwise come as git's combined diff (`diff --cc`, `@@@` hunks, only the
+/// lines that differ from every parent, and only the files that do), which
+/// isn't one change to review. Against its first parent a merge shows what it
+/// brought into its branch, as review tools show one. git show has read
+/// `--first-parent` this way for a long time (since 2.31 it means
+/// `--diff-merges=first-parent`, which older gits don't know), and no
+/// `log.diffMerges` setting changes it (`-m` would follow that setting).
+pub const FIRST_PARENT: &str = "--first-parent";
 
 /// Which change Rift is looking at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,8 +342,8 @@ fn listing_jobs(source: &Source, base: &str) -> Vec<Vec<String>> {
         ],
         Source::Show(rev) => vec![
             s(&["show", "-s", "--format=%H%x00%h%x00%s%x00%an%x00%aI%x00%P", rev]),
-            s(&["show", "--format=", "--name-status", "-z", rev]),
-            s(&["show", "--format=", "--numstat", "-z", rev]),
+            s(&["show", "--format=", FIRST_PARENT, "--name-status", "-z", rev]),
+            s(&["show", "--format=", FIRST_PARENT, "--numstat", "-z", rev]),
         ],
     }
 }
@@ -772,7 +784,7 @@ pub fn file_diff_args(source: &Source, base: &str, path: &str, old: Option<&str>
             }
         }
         Source::Show(rev) => {
-            for a in ["show", "--format=", &ctx, "--inter-hunk-context=0", "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", rev, "--"] {
+            for a in ["show", "--format=", FIRST_PARENT, &ctx, "--inter-hunk-context=0", "-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", rev, "--"] {
                 args.push(a.into());
             }
             args.push(literal(path));
@@ -1016,6 +1028,27 @@ mod tests {
         // diff.interHunkContext says.
         for args in [&diff, &todo, &show, &staged] {
             assert!(args.contains(&"--inter-hunk-context=0".to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_is_read_against_its_first_parent() {
+        // Its files, their counts and one file's diff: a merge against its
+        // first parent (git would write a combined diff), anything else as
+        // it always was (it has only that parent).
+        assert_eq!(FIRST_PARENT, "--first-parent");
+        let show = file_diff_args(&Source::Show("abc".into()), "HEAD", "n", Some("o"), 3);
+        assert!(show.contains(&FIRST_PARENT.to_string()), "{show:?}");
+        let jobs = listing_jobs(&Source::Show("abc".into()), "HEAD");
+        assert_eq!(jobs.len(), 3);
+        for job in &jobs[1..] {
+            assert!(job.contains(&FIRST_PARENT.to_string()) && job.contains(&"abc".to_string()), "{job:?}");
+        }
+        assert!(jobs[1].contains(&"--name-status".to_string()) && jobs[2].contains(&"--numstat".to_string()), "{jobs:?}");
+        // The other sources compare no commit with its parents.
+        for source in [Source::Diff, Source::Todo, Source::Staged] {
+            assert!(!file_diff_args(&source, "HEAD", "n", None, 3).contains(&FIRST_PARENT.to_string()));
+            assert!(listing_jobs(&source, "HEAD").iter().all(|j| !j.contains(&FIRST_PARENT.to_string())));
         }
     }
 

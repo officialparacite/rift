@@ -338,6 +338,165 @@ try:
 
     ok("show: each commit names its parent and says how many it has, and a --rev past the first commit says so with the count", check_show_end)
 
+    # ---------------------------------------------------------------- merges
+    # A merge is read against its first parent, as review tools show one: the
+    # files it changed there, each with its hunks (git's own default for a
+    # merge is a combined diff, `diff --cc` with `@@@` hunks, which leaves out
+    # the files only one side changed), and its commit says how many parents
+    # it has. Every answer is checked against git's own diff of the merge's
+    # first parent and the merge.
+    FLAGS = ["-M", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--inter-hunk-context=0"]
+
+    def merge_repo():
+        m = os.path.join(TMP, "merges")
+        os.makedirs(m)
+        git(m, "init", "-q", "-b", "main", ".")
+        nums = lambda first, last: "".join(f"{i}\n" for i in range(first, last + 1))
+        write(f"{m}/a.txt", nums(1, 20))
+        write(f"{m}/b.txt", "b\n")
+        write(f"{m}/c.txt", "base\n")
+        write(f"{m}/moved.txt", nums(1, 8))
+        write(f"{m}/keep.txt", "keep\n")
+        git(m, "add", "-A")
+        git(m, "commit", "-qm", "base")
+        # Branches: "clean" changes what nobody else does, "side" what main
+        # changes too, "x" and "y" a file each (an octopus merge of both).
+        git(m, "checkout", "-qb", "clean")
+        write(f"{m}/b.txt", "b\nfrom clean\n")
+        write(f"{m}/new-clean.txt", "new from clean\n")
+        git(m, "add", "-A")
+        git(m, "commit", "-qm", "clean: b and a new file")
+        git(m, "checkout", "-q", "-b", "side", "main")
+        write(f"{m}/a.txt", nums(1, 20).replace("\n3\n", "\nTHREE\n"))
+        write(f"{m}/c.txt", "side\n")
+        write(f"{m}/side.txt", "new on the side\nsecond line\n")
+        git(m, "mv", "moved.txt", "renamed.txt")
+        git(m, "add", "-A")
+        git(m, "commit", "-qm", "side: a, c, a new file and a rename")
+        for b, f in (("x", "x.txt"), ("y", "y.txt")):
+            git(m, "checkout", "-q", "-b", b, "main")
+            write(f"{m}/{f}", f"{b}\n")
+            git(m, "add", "-A")
+            git(m, "commit", "-qm", f"{b}: a file")
+        git(m, "checkout", "-q", "main")
+        write(f"{m}/a.txt", nums(1, 20).replace("\n17\n", "\nSEVENTEEN\n"))
+        write(f"{m}/c.txt", "main\n")
+        git(m, "commit", "-qam", "main: a and c")
+        # A clean merge, then one with a conflict, resolved by hand (with a
+        # line neither side had), then an octopus and one that keeps only
+        # main's side (-s ours: nothing changed against its first parent).
+        git(m, "merge", "-q", "--no-ff", "clean", "-m", "merge clean")
+        r = subprocess.run(["git", "merge", "side", "-m", "merge side"], cwd=m, env=ENV, capture_output=True, text=True)
+        assert r.returncode != 0 and "CONFLICT" in r.stdout, r.stdout + r.stderr
+        write(f"{m}/c.txt", "main\nand side, resolved\n")
+        write(f"{m}/keep.txt", "keep\nchanged while resolving\n")
+        git(m, "add", "-A")
+        git(m, "commit", "-qm", "merge side, resolved")
+        git(m, "merge", "-q", "--no-ff", "x", "y", "-m", "octopus")
+        git(m, "checkout", "-q", "-b", "z", "main~3")
+        write(f"{m}/z.txt", "z\n")
+        git(m, "add", "-A")
+        git(m, "commit", "-qm", "z: a file")
+        git(m, "checkout", "-q", "main")
+        git(m, "merge", "-q", "-s", "ours", "z", "-m", "ours: keep main's side")
+        return m
+
+    def first_parent_files(m, rev):
+        """(path, status, old path, add, del) for each file of REV against its
+        first parent, as git's own diff of the two gives them."""
+        names = git(m, "diff", "--name-status", "-z", "-M", f"{rev}^1", rev).split("\0")
+        stats = {}
+        for field in git(m, "diff", "--numstat", "-M", f"{rev}^1", rev).splitlines():
+            add, dele, path = field.split("\t")
+            stats[path.split(" => ")[-1].strip("{}") if " => " in path else path] = (int(add), int(dele))
+        out, i = [], 0
+        while i < len(names) and names[i]:
+            code = names[i]
+            if code[0] in "RC":
+                old, path = names[i + 1], names[i + 2]
+                i += 3
+            else:
+                old, path = None, names[i + 1]
+                i += 2
+            add, dele = stats.get(path, (None, None))
+            out.append((path, code[0], old, add, dele))
+        return sorted(out)
+
+    def check_merges():
+        m = merge_repo()
+        ids = lambda rev: git(m, "rev-list", "--parents", "-n", "1", rev).split()
+        # Each merge (and a commit that isn't one): what it changed against
+        # its first parent, as git's own diff of the two has it.
+        seen = {}
+        for rev, parents in (("HEAD", 2), ("HEAD~1", 3), ("HEAD~2", 2), ("HEAD~3", 2), ("HEAD~4", 1), ("HEAD~5", 0), ("HEAD~2^2", 1), ("HEAD~1^3", 1)):
+            root = one_root("--root", m, "--source", "show", "--rev", rev)
+            assert root["ok"] and root["error"] is None, (rev, root)
+            c = root["commit"]
+            own = ids(rev)
+            assert c["id"] == own[0] and c["parents"] == parents == len(own) - 1, (rev, c, own)
+            assert c["parent"] == (own[1] if parents else None), (rev, c)
+            files = sorted((f["path"], f["status"], f["old_path"], f["add"], f["del"]) for f in root["files"])
+            if parents:
+                assert files == [(p, "A" if s == "C" else s, o, a, d) for p, s, o, a, d in first_parent_files(m, rev)], (rev, files, first_parent_files(m, rev))
+            seen[rev] = files
+            # Each file's diff is git's diff of the first parent and the merge.
+            for f in root["files"]:
+                d = rift("diff", "--root", m, "--path", f["path"], "--source", "show", "--rev", rev, "--no-syntax")
+                if parents:
+                    paths = [f["path"]] + ([f["old_path"]] if f["old_path"] else [])
+                    want = git(m, "diff", "-U3", *FLAGS, f"{rev}^1", rev, "--", *paths)
+                    assert d["patch"] == want, (rev, f["path"], d["patch"], want)
+                assert d["hunks"] or f["status"] == "R", (rev, f["path"], d)
+                kinds = [l[0] for l in lines_of(d)]
+                assert kinds.count("+") == f["add"] and kinds.count("-") == f["del"], (rev, f, kinds)
+        # The clean merge: what it brought from its branch, and nothing else.
+        assert seen["HEAD~3"] == [("b.txt", "M", None, 1, 0), ("new-clean.txt", "A", None, 1, 0)], seen["HEAD~3"]
+        # The conflict, resolved: c.txt against main's side, the file only
+        # the side changed, the rename, and the line added while resolving.
+        assert seen["HEAD~2"] == [("a.txt", "M", None, 1, 1), ("c.txt", "M", None, 1, 0), ("keep.txt", "M", None, 1, 0),
+                                  ("renamed.txt", "R", "moved.txt", 0, 0), ("side.txt", "A", None, 2, 0)], seen["HEAD~2"]
+        d = rift("diff", "--root", m, "--path", "c.txt", "--source", "show", "--rev", "HEAD~2")
+        assert lines_of(d) == [(" ", 1, 1, "main"), ("+", None, 2, "and side, resolved")], lines_of(d)
+        d = rift("diff", "--root", m, "--path", "a.txt", "--source", "show", "--rev", "HEAD~2", "--context", "0")
+        assert lines_of(d) == [("-", 3, None, "3"), ("+", None, 3, "THREE")], lines_of(d)
+        d = rift("diff", "--root", m, "--path", "side.txt", "--source", "show", "--rev", "HEAD~2")
+        assert lines_of(d) == [("+", None, 1, "new on the side"), ("+", None, 2, "second line")], lines_of(d)
+        # Coloured too: each version git has (the first parent's and the merge's).
+        d = rift("diff", "--root", m, "--path", "a.txt", "--source", "show", "--rev", "HEAD~2")
+        assert d["error"] is None and len(d["hunks"]) == 1, d
+        # The octopus: three parents, its two branches' files; -s ours: two
+        # parents and nothing changed against the first.
+        assert seen["HEAD~1"] == [("x.txt", "A", None, 1, 0), ("y.txt", "A", None, 1, 0)], seen["HEAD~1"]
+        assert seen["HEAD"] == [], seen["HEAD"]
+        # A file the merge didn't change against its first parent.
+        e = rift("diff", "--root", m, "--path", "keep.txt", "--source", "show", "--rev", "HEAD~3", code=1)
+        assert e["code"] == "no_such_file", e
+        # grep reads a merge the same way: the lines it adds against its first
+        # parent, and with --all the ones it takes out and those around them.
+        g = rift("grep", "--root", m, "--find", "e", "--source", "show", "--rev", "HEAD~2")
+        assert [(p["file"], p["lines"][0], p["note"]) for p in g["places"]] == [
+            ("a.txt", 3, "THREE"), ("c.txt", 2, "and side, resolved"), ("keep.txt", 2, "changed while resolving"),
+            ("side.txt", 1, "new on the side"), ("side.txt", 2, "second line")], g["places"]
+        g = rift("grep", "--root", m, "--find", "3", "--all", "--source", "show", "--rev", "HEAD~2")
+        assert ("a.txt", 3, "-") in [(p["file"], p["lines"][0], p["side"]) for p in g["places"]], g["places"]
+        # Stepping back (HEAD~N, as the panel steps) goes along first parents,
+        # through the merges, and ends where they do.
+        steps = []
+        while True:
+            root = one_root("--root", m, "--source", "show", "--rev", f"HEAD~{len(steps)}")
+            if not root["ok"]:
+                break
+            steps.append(root["commit"]["parents"])
+        assert steps == [2, 3, 2, 2, 1, 0], steps
+        assert root["error"]["code"] == "no_commit" and root["error"]["help"] == "it has 6 commits", root["error"]
+        # A file in the merge's own folder below the top, and a merge read
+        # from a subfolder: paths from the top, as always.
+        sub = os.path.join(m, "sub")
+        os.makedirs(sub)
+        assert sorted(f["path"] for f in one_root("--root", sub, "--source", "show", "--rev", "HEAD~2")["files"]) == [x[0] for x in seen["HEAD~2"]]
+
+    ok("show: a merge is its change against its first parent (a clean one, one with a conflict resolved, an octopus, -s ours): its files, hunks and grep, each as git's own diff of the two, and its commit says how many parents it has", check_merges)
+
     # ---------------------------------------------------------------- odd files
     def check_odd():
         write(f"{repo}/with space.md", "a\n")
