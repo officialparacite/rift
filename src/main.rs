@@ -395,6 +395,7 @@ fn file_json(f: &File) -> Value {
         "todo": f.todo,
         "changed": f.changed,
         "reviewed": f.reviewed,
+        "index": f.index,
     })
 }
 

@@ -54,6 +54,13 @@ pub struct File {
     /// of those are reviewed; None for a binary file or a commit.
     pub changed: Option<u32>,
     pub reviewed: Option<u32>,
+    /// The index's object id for the file, as `git status --porcelain=v2`
+    /// gives it (its hI: all zeros for a file staged as deleted), so a panel
+    /// can tell whose staged content changed without reading every diff
+    /// again; None for an untracked file (the index has no entry), for a file
+    /// in a merge conflict (the index has its stages instead of one entry)
+    /// and in a commit's own change.
+    pub index: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +391,7 @@ fn listing_of(source: &Source, repo: &Repo, status: &str, outs: Vec<Result<Out>>
                     // A conflict's index entries aren't a review: git's to settle.
                     f.conflict = s.conflict;
                     f.staged = !s.conflict;
+                    f.index = s.index.clone();
                 }
                 if !f.binary {
                     let n = reviewed.get(&f.path).map(|s| s.del.len() + s.add.len()).unwrap_or(0);
@@ -465,11 +473,13 @@ pub fn status_files(text: &str) -> Vec<File> {
                 todo: true,
                 changed: None,
                 reviewed: None,
+                index: None,
             });
             continue;
         }
         if let Some(rest) = field.strip_prefix("u ") {
             // "u XY sub m1 m2 m3 mW h1 h2 h3 path": the path is the tenth.
+            // (Its index entry is three stages, not one: no index id.)
             let path = rest.splitn(10, ' ').nth(9).unwrap_or("").to_string();
             files.push(File {
                 path,
@@ -484,13 +494,17 @@ pub fn status_files(text: &str) -> Vec<File> {
                 todo: true,
                 changed: None,
                 reviewed: None,
+                index: None,
             });
             continue;
         }
         if let Some(rest) = field.strip_prefix("1 ") {
+            // "1 XY sub mH mI mW hH hI path": hI, the index's object, is the
+            // sixth after XY.
             let mut parts = rest.splitn(8, ' ');
             let xy = parts.next().unwrap_or("..");
-            let path = parts.nth(6).unwrap_or("").to_string();
+            let index = parts.nth(5).map(str::to_string);
+            let path = parts.next().unwrap_or("").to_string();
             files.push(File {
                 path,
                 old_path: None,
@@ -504,14 +518,17 @@ pub fn status_files(text: &str) -> Vec<File> {
                 todo: !xy.ends_with('.'),
                 changed: None,
                 reviewed: None,
+                index,
             });
             continue;
         }
         if let Some(rest) = field.strip_prefix("2 ") {
-            // A rename: its old path is the field right after this one.
+            // A rename: "2 XY sub mH mI mW hH hI Xscore path", its old path
+            // the field right after this one; hI is the new path's in the index.
             let mut parts = rest.splitn(9, ' ');
             let xy = parts.next().unwrap_or("..");
-            let path = parts.nth(7).unwrap_or("").to_string();
+            let index = parts.nth(5).map(str::to_string);
+            let path = parts.nth(1).unwrap_or("").to_string();
             let old = fields.get(i).map(|s| s.to_string());
             i += 1;
             files.push(File {
@@ -527,6 +544,7 @@ pub fn status_files(text: &str) -> Vec<File> {
                 todo: !xy.ends_with('.'),
                 changed: None,
                 reviewed: None,
+                index,
             });
         }
     }
@@ -706,6 +724,7 @@ pub(crate) fn name_status(text: &str) -> Vec<File> {
             todo: false,
             changed: None,
             reviewed: None,
+            index: None,
         });
     }
     files
@@ -943,6 +962,30 @@ mod tests {
         assert_eq!(got, vec![("src/a.rs", 'M', None, false), ("new.rs", 'R', Some("old.rs"), false), ("fresh.txt", 'A', None, true)]);
         let mut r = repo_from(PathBuf::from("/x"), "/x/.git", text);
         assert_eq!((r.branch.take().as_deref(), r.head.as_deref(), r.name.as_str()), (Some("main"), Some("abc"), "x"));
+    }
+
+    #[test]
+    fn each_file_says_its_index_object_as_the_status_gives_it() {
+        // hI, the index's object, is the eighth field of a changed entry and
+        // of a rename (its score and path come after it); an untracked file
+        // has no index entry, a conflict three stages instead of one, and a
+        // file staged as deleted git's zero id. A path with spaces keeps them.
+        let (h, i, z) = ("1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222", "0000000000000000000000000000000000000000");
+        let text = format!(
+            "# branch.oid abc\u{0}1 MM N... 100644 100644 100644 {h} {i} src/a b.rs\u{0}\
+             1 .M N... 100644 100644 100644 {h} {h} same.rs\u{0}1 D. N... 100644 000000 000000 {h} {z} gone.rs\u{0}\
+             2 R. N... 100644 100644 100644 {h} {i} R100 new.rs\u{0}old.rs\u{0}\
+             u UU N... 100644 100644 100644 100644 {h} {i} {z} both.rs\u{0}? fresh.txt\u{0}"
+        );
+        let files = status_files(&text);
+        let got: Vec<(&str, Option<&str>)> = files.iter().map(|f| (f.path.as_str(), f.index.as_deref())).collect();
+        assert_eq!(
+            got,
+            vec![("src/a b.rs", Some(i)), ("same.rs", Some(h)), ("gone.rs", Some(z)), ("new.rs", Some(i)), ("both.rs", None), ("fresh.txt", None)]
+        );
+        assert_eq!(files[3].old_path.as_deref(), Some("old.rs"), "the rename's old path is still the next field");
+        // A commit's own files (name-status) have no index entry to speak of.
+        assert!(name_status("M\u{0}a.rs\u{0}R090\u{0}o.rs\u{0}n.rs\u{0}").iter().all(|f| f.index.is_none()));
     }
 
     #[test]

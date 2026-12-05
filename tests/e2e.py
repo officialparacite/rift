@@ -1101,6 +1101,80 @@ try:
 
     ok("reviewed is staged: each file's lines reviewed, each changed line's flag, and todo is what isn't staged", check_reviewed_is_staged)
 
+    def check_index_ids():
+        # Each changed file says its index object (git status's hI), so a
+        # panel can tell whose staged content changed from a scan alone.
+        r = review_repo("index-ids")
+        write(f"{r}/a.txt", "".join(f"{i}\n" for i in range(1, 21)))
+        write(f"{r}/b.txt", "b1\nb2\n")
+        write(f"{r}/gone.txt", "bye\n")
+        write(f"{r}/old name.txt", "same\ntext\nhere\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        write(f"{r}/a.txt", "1\nTWO\n" + "".join(f"{i}\n" for i in range(3, 15)) + "FIFTEEN\n" + "".join(f"{i}\n" for i in range(16, 21)))
+        write(f"{r}/b.txt", "b1\nB2\n")
+        write(f"{r}/fresh.txt", "new\n")
+        git(r, "rm", "-q", "gone.txt")
+        git(r, "mv", "old name.txt", "new name.txt")
+
+        def blob(path):
+            out = git(r, "ls-files", "-s", "-z", "--", path).split("\0")[0]
+            return out.split(" ")[1] if out else None
+
+        zero = "0" * len(git(r, "rev-parse", "HEAD").strip())
+        f = files_of(r)
+        assert f["a.txt"]["index"] == blob("a.txt") and f["b.txt"]["index"] == blob("b.txt"), (f["a.txt"], f["b.txt"])
+        assert f["a.txt"]["index"] == git(r, "rev-parse", "HEAD:a.txt").strip(), "nothing of it staged: the index has what HEAD has"
+        assert f["fresh.txt"]["index"] is None, "an untracked file has no index entry"
+        assert f["gone.txt"]["index"] == zero, "staged as deleted: git's zero id"
+        assert f["new name.txt"]["index"] == blob("new name.txt") and f["new name.txt"]["old_path"] == "old name.txt", f["new name.txt"]
+        # Every source that lists from the status says the same; a commit's
+        # own change has none; a file's diff carries it too.
+        t = files_of(r, "--source", "todo")
+        assert t["a.txt"]["index"] == f["a.txt"]["index"] and t["fresh.txt"]["index"] is None, t
+        s = files_of(r, "--source", "staged")
+        assert s["gone.txt"]["index"] == zero and s["new name.txt"]["index"] == f["new name.txt"]["index"], s
+        assert all(x["index"] is None for x in files_of(r, "--source", "show", "--rev", "HEAD").values())
+        assert rift("diff", "--root", r, "--path", "a.txt")["file"]["index"] == f["a.txt"]["index"]
+        # One change of a.txt staged: a.txt's id moves to the staged blob, no
+        # other file's does.
+        write(f"{TMP2}/index-ids.diff", "--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-2\n+TWO\n")
+        git(r, "apply", "--cached", "--unidiff-zero", f"{TMP2}/index-ids.diff")
+        g = files_of(r)
+        assert g["a.txt"]["index"] == blob("a.txt") != f["a.txt"]["index"], (g["a.txt"], f["a.txt"])
+        assert {p: x["index"] for p, x in g.items() if p != "a.txt"} == {p: x["index"] for p, x in f.items() if p != "a.txt"}
+        # The other change staged instead, by the same number of lines: the
+        # counts read the same, the id doesn't (what only the id can tell).
+        git(r, "reset", "-q", "--", "a.txt")
+        write(f"{TMP2}/index-ids-2.diff", "--- a/a.txt\n+++ b/a.txt\n@@ -15 +15 @@\n-15\n+FIFTEEN\n")
+        git(r, "apply", "--cached", "--unidiff-zero", f"{TMP2}/index-ids-2.diff")
+        h = files_of(r)
+        same = lambda x: {k: v for k, v in x.items() if k != "index"}
+        assert same(h["a.txt"]) == same(g["a.txt"]) and h["a.txt"]["index"] not in (g["a.txt"]["index"], f["a.txt"]["index"]), (h["a.txt"], g["a.txt"])
+        # git rewriting its index with nothing changed (a status refreshing
+        # it, a file touched): every id stays, the scan answers byte for byte.
+        before = subprocess.run([BIN, "scan", "--root", r, "--json"], env=ENV, capture_output=True).stdout
+        os.utime(f"{r}/b.txt")
+        git(r, "status", "--porcelain")
+        subprocess.run(["git", "update-index", "-q", "--refresh"], cwd=r, env=ENV, capture_output=True)
+        assert subprocess.run([BIN, "scan", "--root", r, "--json"], env=ENV, capture_output=True).stdout == before, "nothing changed: the same answer"
+        # A conflict: three stages, no one entry.
+        c = review_repo("index-ids-conflict")
+        write(f"{c}/x.txt", "base\n")
+        git(c, "add", "-A")
+        git(c, "commit", "-qm", "base")
+        git(c, "checkout", "-q", "-b", "other")
+        write(f"{c}/x.txt", "other\n")
+        git(c, "commit", "-qam", "other")
+        git(c, "checkout", "-q", "main")
+        write(f"{c}/x.txt", "mine\n")
+        git(c, "commit", "-qam", "mine")
+        subprocess.run(["git", "merge", "-q", "other"], cwd=c, env=ENV, capture_output=True)
+        x = files_of(c)["x.txt"]
+        assert x["conflict"] and x["index"] is None, x
+
+    ok("scan: each file's index object as git status gives it (an untracked file none, a conflict none, staged as deleted git's zero id), moving only with what's staged", check_index_ids)
+
     def check_renamed_review():
         # A renamed file's staged lines are reviewed like any other's; in todo
         # (the index against the files) there is no rename, only what's left.
