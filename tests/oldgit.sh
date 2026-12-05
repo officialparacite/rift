@@ -4,19 +4,22 @@
 #     tests/oldgit.sh [VERSION...]
 #     RIFT_OLD_GITS=... python3 tests/e2e.py
 #
-# The default versions are the oldest git rift works with and its first
-# releases (2.17.0, 2.17.6), the ones around each way an older git answers
-# differently (2.18.5, 2.20.5, 2.30.9, 2.31.8: --ita-invisible-in-index's
-# default, --show-toplevel without a work tree, --path-format), the gits
-# Ubuntu 20.04 and Debian 11 ship (2.25.1, 2.30.2), and gits rift refuses
-# (2.11.4, 2.15.4, 2.16.2). Each one is built from its release on kernel.org
-# into ${RIFT_OLD_GIT_DIR:-~/.cache/rift-old-gits}/VERSION/bin/git, without
-# what the tests don't use (translations, https, Perl, Python, Tcl), once.
-# It needs make, a C compiler and zlib. The last line printed is the
-# RIFT_OLD_GITS to use.
+# The default versions are the oldest git rift works with (2.17.0, 2.17.6),
+# the ones on each side of a way older gits answer differently (2.18.5 and
+# 2.20.5: a file added with -N; 2.20.5 and 2.25.1: --show-toplevel without a
+# work tree; 2.30.9 and 2.31.8: --path-format; 2.35.8: core.fsmonitor as a
+# hook; 2.39.5 and 2.45.4: GIT_INTERNAL_SUPER_PREFIX, a .git folder called a
+# bare repository, a time in UTC), the gits Ubuntu 20.04 and Debian 11 ship
+# (2.25.1, 2.30.2), Ubuntu 22.04's line (2.34.8), Debian 12's git (2.39.5),
+# and gits rift refuses (2.11.4, 2.15.4, 2.16.2). Each is built once, from
+# its release on kernel.org, into
+# ${RIFT_OLD_GIT_DIR:-~/.cache/rift-old-gits}/VERSION/bin/git, without what
+# the tests don't use (translations, https, Perl, Python, Tcl). It needs
+# make, a C compiler and zlib. The last line printed is the RIFT_OLD_GITS to
+# use.
 set -eu
 dir=${RIFT_OLD_GIT_DIR:-$HOME/.cache/rift-old-gits}
-versions=${*:-2.11.4 2.15.4 2.16.2 2.17.0 2.17.6 2.18.5 2.20.5 2.25.1 2.30.2 2.30.9 2.31.8}
+versions=${*:-2.11.4 2.15.4 2.16.2 2.17.0 2.17.6 2.18.5 2.20.5 2.25.1 2.30.2 2.30.9 2.31.8 2.34.8 2.35.8 2.39.5 2.45.4}
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 mkdir -p "$dir/src"
 gits=""

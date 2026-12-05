@@ -2910,7 +2910,7 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
         write(m, json.dumps({"rift": 1, "places": [{"file": "a.txt", "lines": [8, 8], "code": "eight", "replace_with": "EIGHT"}]}))
         p = os.path.join(top, "p.diff")
         write(p, "--- a/keep.txt\n+++ b/keep.txt\n@@ -1 +1 @@\n-keep\n+kept\n")
-        reads = [["scan", "--root", k(name)] for name in ("main", "sub", "wt", "sep", "sep_in", "linked", "linked_in", "dotgit", "plain")]
+        reads = [["scan", "--root", k(name)] for name in ("main", "sub", "wt", "sep", "sep_in", "linked", "linked_in", "plain")]
         reads.append(["scan", *[a for name in ("main", "sub", "wt", "sep", "linked", "plain") for a in ("--root", k(name))]])
         sources = [[], ["--source", "todo"], ["--source", "staged"], ["--source", "show"], ["--source", "show", "--rev", "HEAD~1"],
                    ["--source", "show", "--rev", "HEAD^2"], ["--source", "show", "--rev", "HEAD~9"]]
@@ -3071,15 +3071,24 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
             env = git_env(gits, RIFT_TEST_REAL_GIT=REAL_GIT)
             this = answers_with(git_env(), top, R, reads, steps, f"{label}-this")
             older = answers_with(env, top, R, reads, steps, f"{label}-older")
-            # A bare repository: refused by both, each in its own words.
-            bare = [json.loads(subprocess.run([BIN, "scan", "--root", R["bare"]], env=e, capture_output=True, text=True).stdout)["roots"][0]["error"]
-                    for e in (git_env(), env)]
-            return label, reads, steps, this, older, bare
+            # A .git folder and a bare repository have no work tree: refused
+            # by both, in each git's own words (2.38 to 2.43 call a .git
+            # folder a bare repository); a git before 2.25, which says nothing
+            # there, in 2.25's (rift's own fallback).
+            p = os.path.join(top, "p.diff")
+            refusals = []
+            for e in (git_env(), env):
+                for args in (["scan", "--root", R["dotgit"]], ["scan", "--root", R["bare"]], ["show", "--root", R["dotgit"], "--path", "a.txt"],
+                             ["apply", "--root", R["dotgit"], "--patch", p, "--check"], ["places", "--root", R["dotgit"], "--text", p]):
+                    res = subprocess.run([BIN, *args], env=e, capture_output=True, text=True)
+                    out = json.loads(res.stdout)
+                    refusals.append((args[0], args[2] == R["bare"], out["roots"][0]["error"] if args[0] == "scan" else out))
+            return label, reads, steps, this, older, refusals
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
             results = list(pool.map(compare, sets))
         wrong, count = [], 0
-        for label, reads, steps, this, older, bare in results:
+        for label, reads, steps, this, older, refusals in results:
             labels = [" ".join(a) for a in reads] + [" ".join(a) for seq in steps for a in seq]
             for what, w, g in zip(labels, this[0], older[0]):
                 count += 1
@@ -3089,8 +3098,11 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
             for n, (w, g) in enumerate(zip(this[1], older[1])):
                 if w != g:
                     wrong.append(f"{label}: the files or the index after sequence {n + 1} ({' then '.join(s[0] for s in steps[n])})")
-            for e in bare:
-                assert e["code"] == "git_failed" and ("must be run in a work tree" in e["message"] or "cannot use bare repository" in e["message"]), (label, e)
+            before_225 = label == "stand-in" or version_of(next(g for g in older_gits if label == f"git-{version_of(g)[1]}"))[0] < (2, 25)
+            for n, (cmd, is_bare, e) in enumerate(refusals):
+                assert e.get("code") == "git_failed" and ("must be run in a work tree" in e["message"] or "cannot use bare repository" in e["message"]), (label, cmd, e)
+                if n >= len(refusals) // 2 and before_225 and not is_bare:
+                    assert e["message"] == "git rev-parse: fatal: this operation must be run in a work tree", (label, cmd, e)
             # What the answers say is right, not only alike: each repository
             # by its own name, the -N files not reviewed, the move a rename,
             # the commit's time in UTC, the .git folder refused.
@@ -3105,8 +3117,6 @@ os.execv(REAL, [REAL, *pre, sub, *rest] if sub else [REAL, *args])
             assert moved == [("new-name.txt", "R", "old-name.txt", False)], (label, moved)
             when = json.loads(this[0][reads.index(["scan", "--root", "<main>", "--source", "show"])][1])["roots"][0]["commit"]["when"]
             assert when == "2026-01-02T03:04:05Z", (label, when)
-            dotgit = json.loads(this[0][reads.index(["scan", "--root", "<dotgit>"])][1])["roots"][0]["error"]
-            assert dotgit["code"] == "git_failed" and "must be run in a work tree" in dotgit["message"], (label, dotgit)
         assert not wrong, f"{len(wrong)} differ:\n    " + "\n    ".join(wrong[:12])
         print(f"    ({len(results)} gits: {', '.join(r[0] for r in results)}; {count // len(results)} answers and {len(results[0][2])} sequences each, against this git's)")
 
