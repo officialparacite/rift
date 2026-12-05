@@ -68,7 +68,10 @@ into **parts**:
 `class` is what the piece *is* (`keyword`, `string`, `comment`, `function`,
 `type`, `number`, `constant`), never a colour: the panel paints it in the
 layout's own theme. `word` marks the pieces that differ from the line this
-one replaces, so only what really changed is lit.
+one replaces, so only what really changed is lit. Inside a change the lines
+pair up as side by side shows them (the first removed line with the first
+added one, and so on), even when git's "\ No newline at end of file" note
+sits between them.
 
 Colours come from each version of the file as a whole, not from the diff's own
 lines, because a quote or a comment that opened higher up decides what the
@@ -129,6 +132,22 @@ sentence, and often a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs; anywhere else it
 comes back as JSON, so the panel can show it without reading prose.
 
+## Your git
+
+rift runs your own git, so your hooks, filters, line endings and worktrees
+count as they always do. A few settings would change what git writes where
+rift reads it, and on rift's own calls those are set back to git's defaults:
+`diff.interHunkContext` (nearby changes stay hunks of their own),
+`diff.renames` and `status.renames`, `diff.ignoreSubmodules` (an `ignore` in
+`.gitmodules` still counts) and `diff.submodule`, `diff.suppressBlankEmpty`,
+`core.quotePath`, `log.showSignature`, `log.showRoot`,
+`i18n.logOutputEncoding`, and for `rift apply` `apply.whitespace` and
+`apply.ignoreWhitespace`, so a change lands exactly as `rift patch` showed it.
+git's messages come in English, and `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`
+and `GIT_ICASE_PATHSPECS` are left out of its environment. Left as you set
+them: the diff algorithm, which files are binary, rename limits and the
+length of a short id.
+
 ## Speed
 
 Every git command an answer needs that doesn't depend on another's runs at
@@ -156,7 +175,9 @@ files, a file with no newline at the end, a 400-file change, staging and
 throwing away some lines or whole files (and undoing it), messages read and
 applied (and put back), several places in one message, a plain diff of two
 files and one whose counts were written by hand, code that moved or changed
-under you, and every way it can refuse.
+under you, every way it can refuse, and a repository whose config (and git's
+environment) sets every git setting rift pins, answering exactly as one with
+none.
 
 ## Before this
 
