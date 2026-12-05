@@ -50,13 +50,13 @@ without being told.
 
 `detail`, when a place carries it, lists every line of the place in the
 diff's order, the removed ones too: `kind` is `added`, `removed` or `same`,
-`old` the line's number on the side compared from (the last commit for `diff`
-and for `show`'s parent side, the index for `todo`), `new` its number in the
-side compared to (the file; the index for `staged`), `text` the line, and
-`reviewed` as a line of `rift diff` has it. A removed line has `new: null`,
-an added one `old: null`. The lines that aren't removed are exactly the
-place's `lines`, in order, by their `new` numbers: `rift check` refuses a
-detail that doesn't fit, and says what doesn't.
+`old` the line's number on the side compared from (the last commit for
+`diff`, the commit's first parent for `show`, the index for `todo`), `new`
+its number in the side compared to (the file; the index for `staged`),
+`text` the line, and `reviewed` as a line of `rift diff` has it. A removed
+line has `new: null`, an added one `old: null`. The lines that aren't
+removed are exactly the place's `lines`, in order, by their `new` numbers:
+`rift check` refuses a detail that doesn't fit, and says what doesn't.
 
 A place's **text** is what it was made from: the detail's lines that aren't
 removed, joined with newlines, when there is a detail; else `code`.
@@ -203,7 +203,7 @@ kept. Four views:
 | `diff` (the default) | everything not committed yet: the last commit against the files | `git diff HEAD` |
 | `todo` | what's left to review: the index against the files | `git diff` |
 | `staged` | what's reviewed: the last commit against the index | `git diff --cached` |
-| `show --rev REV` | one commit's own change | `git show REV` |
+| `show --rev REV` | one commit's own change: against its first parent (for a merge, what it brought into its branch) | `git show --first-parent REV` |
 
 `rift scan` gives each changed file `staged` (some of it is reviewed),
 `todo` (some isn't), and, outside a commit, `changed` and `reviewed`: the
@@ -226,8 +226,15 @@ between (a `git status` refreshing it does, every few seconds in lazygit).
 `rift diff` says it in its `file` too.
 
 For `show`, the root's `commit` says `id`, `short`, `subject`, `author`,
-`when` and `parent` (its first parent's id, `null` for a repository's first
-commit), so a panel knows when it has reached the end. A `--rev` that names
+`when`, `parent` (its first parent's id, `null` for a repository's first
+commit, so a panel knows when it has reached the end) and `parents` (how
+many parents it has: 0 for a repository's first commit, 1 for most, 2 or
+more for a merge). A merge is read against its first parent, as review
+tools show one: its files and hunks are what changed between its first
+parent and it (what the merge brought into the branch, and anything changed
+while resolving it), and `rift grep` reads it the same way. (git's own
+default for a merge is a combined diff, `diff --cc` with `@@@` hunks, which
+leaves out the files only one side changed.) A `--rev` that names
 no commit is `no_commit`: `HEAD~N` further back than the repository goes
 says "no commit that far back" with how many commits it has in its help
 ("it has 2 commits", counted back along first parents); any other bad rev
@@ -252,6 +259,16 @@ staged` it is refused outright ("a staged change is reviewed: Rift never
 throws it away"); so is `rift stage` there without `--unstage`, since
 everything it shows is reviewed already. A file in a merge conflict is
 refused (`conflict`): that's git's to settle.
+
+Lines thrown away come back as the file writes its lines. When git converts
+a file's line ends (`core.autocrlf`, a `text` or `eol` attribute), its lines
+end in CR LF on the disk and in LF in git's diff and index; a line put back
+then gets a CR LF when the nearest line of the file that stays (above it, or
+below it at the top) has a CR git adds: that line on the disk is git's own
+text of it with a CR before its newline. Otherwise a line comes back byte
+for byte as the index has it, so a file that mixes its endings on purpose
+keeps its mix, and a CR LF file git doesn't convert gets its lines back with
+their CR from the index.
 
 Inside a change the lines pair up as side by side shows them: the first
 removed line beside the first added one, the second beside the second, and

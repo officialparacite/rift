@@ -35,7 +35,7 @@ rift version
 | `--source diff` | everything not committed yet, staged or not (the default) |
 | `--source todo` | what's left to review: what isn't staged |
 | `--source staged` | what's reviewed: the last commit against the index |
-| `--source show --rev REV` | one commit's own change |
+| `--source show --rev REV` | one commit's own change (a merge's against its first parent) |
 | `--context N` | lines of unchanged code around each change (3) |
 | `--no-syntax` | skip the colours |
 | `--no-words` | skip the marks on the words that changed |
@@ -91,10 +91,13 @@ every changed line says whether it's `reviewed`, every file how many of its
 
 `rift discard` throws away what isn't reviewed yet: a file's unstaged changes
 (a file nobody added goes), or some of its lines. Staged lines are never
-touched. Both answer with an `undo` file; `rift undo` puts back exactly what
-was there, once, and refuses when the file or its index entry changed since;
-it answers with a `redo`, the same kind of file, so the undo itself can be
-undone.
+touched. A line thrown away comes back with the line ending of the file's
+lines around it, so a CR LF file that git converts (`core.autocrlf`, an
+`eol` attribute) keeps its CR LF, while a file git doesn't convert gets the
+index's own bytes back, a mix of endings included. Both answer with an
+`undo` file; `rift undo` puts back exactly what was there, once, and refuses
+when the file or its index entry changed since; it answers with a `redo`,
+the same kind of file, so the undo itself can be undone.
 
 ## Searching what the changes add
 
@@ -144,9 +147,14 @@ rift reads it, and on rift's own calls those are set back to git's defaults:
 `i18n.logOutputEncoding`, and for `rift apply` `apply.whitespace` and
 `apply.ignoreWhitespace`, so a change lands exactly as `rift patch` showed it.
 git's messages come in English, and `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`
-and `GIT_ICASE_PATHSPECS` are left out of its environment. Left as you set
-them: the diff algorithm, which files are binary, rename limits and the
-length of a short id.
+and `GIT_ICASE_PATHSPECS` are left out of its environment. So are the
+variables that choose a repository, a work tree, an index or objects
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and the
+rest `git rev-parse --local-env-vars` lists, which a git hook has set for its
+own repository): rift always works on the folder it was given. The config
+given with `git -c` stays, as git keeps it for a command it runs in another
+repository. Left as you set them: the diff algorithm, which files are
+binary, rename limits and the length of a short id.
 
 ## Speed
 
@@ -172,12 +180,14 @@ The end-to-end tests make repositories with git, change files, run `rift` and
 check the answers against what git says: every kind of change, a repository
 with no commit, a detached head, names with spaces, quotes and accents, CRLF
 files, a file with no newline at the end, a 400-file change, staging and
-throwing away some lines or whole files (and undoing it), messages read and
-applied (and put back), several places in one message, a plain diff of two
-files and one whose counts were written by hand, code that moved or changed
-under you, every way it can refuse, and a repository whose config (and git's
-environment) sets every git setting rift pins, answering exactly as one with
-none.
+throwing away some lines or whole files (and undoing it), CR LF files git
+converts, merges (a clean one, one with a conflict resolved, an octopus),
+messages read and applied (and put back), several places in one message, a
+plain diff of two files and one whose counts were written by hand, code that
+moved or changed under you, every way it can refuse, a repository whose
+config (and git's environment) sets every git setting rift pins, answering
+exactly as one with none, and the variables a git hook has, pointing at
+another repository.
 
 ## Before this
 
