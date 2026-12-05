@@ -1368,6 +1368,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grep_reads_each_source_as_rift_diff_does_and_a_file_added_with_n_as_not_in_the_index() {
+        let has = |args: &[String], a: &str| args.iter().any(|x| x == a);
+        for source in [Source::Diff, Source::Todo, Source::Staged, Source::Show("HEAD~1".into())] {
+            let args = grep_args(&source, "HEAD", "-U3");
+            // Nearby changes as hunks of their own, git's own diff of the
+            // lines, the context asked for.
+            for a in ["--inter-hunk-context=0", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "--src-prefix=a/", "--dst-prefix=b/"] {
+                assert!(has(&args, a), "{source:?} {a}: {args:?}");
+            }
+            // The two that compare the index (and never the diff from the last
+            // commit to the files, where a git before 2.19 would leave the
+            // file out).
+            assert_eq!(has(&args, scan::ITA), matches!(source, Source::Todo | Source::Staged), "{source:?}: {args:?}");
+        }
+        assert_eq!(grep_args(&Source::Staged, "HEAD", "-U0")[..5], ["diff", "--cached", scan::ITA, "HEAD", "-M"]);
+        assert_eq!(grep_args(&Source::Show("abc".into()), "HEAD", "-U0")[..5], ["show", "--format=", scan::FIRST_PARENT, "-M", "abc"]);
+    }
+
+    #[test]
     fn reads_a_range_of_lines() {
         assert_eq!(line_range("10-20"), Some((10, 20)));
         assert_eq!(line_range("12"), Some((12, 12)));
@@ -1604,6 +1623,23 @@ fn do_grep(f: &Flags) -> Result<Value> {
     }))
 }
 
+/// The diff grep reads SOURCE's lines from, against BASE, with CONTEXT (-UN):
+/// as `rift diff` reads one, nearby changes as hunks of their own, and the
+/// two that compare the index (todo, staged) reading a file added with
+/// `git add -N` as not in it (`scan::ITA`).
+fn grep_args(source: &Source, base: &str, context: &str) -> Vec<String> {
+    let mut args: Vec<String> = match source {
+        Source::Diff => vec!["diff".into(), base.to_string(), "-M".into()],
+        Source::Todo => vec!["diff".into(), scan::ITA.into()],
+        Source::Staged => vec!["diff".into(), "--cached".into(), scan::ITA.into(), base.to_string(), "-M".into()],
+        Source::Show(rev) => vec!["show".into(), "--format=".into(), scan::FIRST_PARENT.into(), "-M".into(), rev.clone()],
+    };
+    for a in ["--no-color", "--no-ext-diff", "--no-textconv", context, "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"] {
+        args.push(a.into());
+    }
+    args
+}
+
 /// One folder's finds: the added lines of its diff (and of its files nobody
 /// added yet) that HAS says yes to, as (path, line, side, text), sorted by
 /// path and line; with --all, the removed and unchanged lines too (a removed
@@ -1613,18 +1649,7 @@ fn grep_root(given: &str, f: &Flags, has: &dyn Fn(&str) -> bool) -> Result<Optio
     let source = &f.source;
     let dir = run::folder(given)?;
     let context = if f.all { format!("-U{}", f.context) } else { "-U0".to_string() };
-    let more = |base: &str| -> Vec<Vec<String>> {
-        let mut args: Vec<String> = match source {
-            Source::Diff => vec!["diff".into(), base.to_string(), "-M".into()],
-            Source::Todo => vec!["diff".into(), scan::ITA.into()],
-            Source::Staged => vec!["diff".into(), "--cached".into(), scan::ITA.into(), base.to_string(), "-M".into()],
-            Source::Show(rev) => vec!["show".into(), "--format=".into(), scan::FIRST_PARENT.into(), "-M".into(), rev.clone()],
-        };
-        for a in ["--no-color", "--no-ext-diff", "--no-textconv", &context, "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"] {
-            args.push(a.into());
-        }
-        vec![args]
-    };
+    let more = |base: &str| -> Vec<Vec<String>> { vec![grep_args(source, base, &context)] };
     let Some((repo, status, outs)) = scan::look_bare(&dir, &more)? else { return Ok(None) };
     let out = outs.into_iter().next().expect("the diff answers")?;
     // A commit that isn't there is said as scan says it, not as git does.
