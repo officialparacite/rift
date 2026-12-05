@@ -130,12 +130,24 @@ run backwards, it is the undo.
 ## When it can't
 
 Every refusal carries a short code (`no_folder`, `not_a_repo`, `no_such_file`,
-`no_commit`, `bad_args`, `git_failed`, `no_git`, `conflict`, `changed`), a
-sentence, and often a line of help. In a
+`no_commit`, `bad_args`, `git_failed`, `no_git`, `old_git`, `conflict`,
+`changed`), a sentence, and often a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs; anywhere else it
 comes back as JSON, so the panel can show it without reading prose.
 
 ## Your git
+
+rift needs git 2.17 or newer: Ubuntu 18.04's, 20.04's (2.25) and Debian 11's
+(2.30) gits all do, and rift answers on each exactly as on the newest. Where
+an older git lacks an option rift uses, rift gets the same answer without it
+(`rev-parse --path-format`, 2.31; a file added with `git add -N` read as not
+in the index yet, 2.19; and a few more, each listed in
+[docs/protocol.md](docs/protocol.md#which-git)). An older git is refused
+with `old_git`, saying both versions ("rift needs git 2.17 or newer; this
+machine has git 2.11.4"), before anything is written. Only a git older than
+2.31 is asked its version (`git --version`, once a run): a newer one shows
+it knows `rev-parse --path-format` in its first answer, so on the gits most
+machines have the check costs no git run at all.
 
 rift runs your own git, so your hooks, filters, line endings and worktrees
 count as they always do. A few settings would change what git writes where
@@ -174,6 +186,8 @@ cargo test             the parsing, the words, the colours, the messages, and pa
 python3 tests/e2e.py   the real binary on real repositories in a temp folder
 python3 tests/bench.py --bin old=PATH --bin new=PATH    how long each read command takes, per repository
 python3 tests/compare.py --old PATH --new PATH          two builds over the same repositories, every answer byte for byte
+tests/oldgit.sh        builds older gits (2.11 to 2.45) for e2e.py: RIFT_OLD_GITS=... python3 tests/e2e.py
+python3 tests/compare.py --old B --new B --old-git GIT  one build B on an older git and on this one
 ```
 
 The end-to-end tests make repositories with git, change files, run `rift` and
@@ -186,8 +200,11 @@ messages read and applied (and put back), several places in one message, a
 plain diff of two files and one whose counts were written by hand, code that
 moved or changed under you, every way it can refuse, a repository whose
 config (and git's environment) sets every git setting rift pins, answering
-exactly as one with none, and the variables a git hook has, pointing at
-another repository.
+exactly as one with none, the variables a git hook has, pointing at
+another repository, and older gits: each one rift supports (RIFT_OLD_GITS,
+or a stand-in that answers as they do) gives every answer and change this
+git gives, on repositories it made itself, one too old is refused before
+anything is written, and only a git older than 2.31 is asked its version.
 
 ## Before this
 

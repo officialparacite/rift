@@ -178,8 +178,8 @@ apply nothing. `--check` changes nothing and only says whether it would land.
 ## When Rift says no
 
 Every refusal carries a code (`bad_message`, `apply_failed`, `not_a_repo`,
-`no_such_file`, `no_commit`, `bad_args`, `conflict`, `changed`), a sentence
-and usually a line of help. In a
+`no_such_file`, `no_commit`, `bad_args`, `conflict`, `changed`, `old_git`), a
+sentence and usually a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs, with the place in
 the message underlined; anywhere else it comes back as JSON:
 
@@ -191,6 +191,62 @@ the message underlined; anywhere else it comes back as JSON:
 
 (Rift's own answers, like this one, say what they are with `kind`: only the
 messages that travel between you, an agent and Rift go without it.)
+
+`old_git` is the whole run's refusal: the git Rift runs is older than 2.17,
+the oldest it works with (below, "Which git"), so every command that reads
+a repository, or would have git write, answers it, `rift scan` once for all
+its folders rather than on each. Its message says both versions, its help
+which git that is:
+
+```json
+{ "rift": 1, "kind": "error", "code": "old_git",
+  "message": "rift needs git 2.17 or newer; this machine has git 2.11.4",
+  "help": "/usr/bin/git is git 2.11.4: install git 2.17 or newer, or put a newer git ahead of it on PATH",
+  "at": null }
+```
+
+Nothing is changed before it. Rift learns enough of git's version from its
+first answer, where the folder's repository is: a git that knows `rev-parse
+--path-format` (2.31 and newer) is new enough and is never asked, so it
+costs nothing; any other is asked `git --version`, once per run, before
+Rift uses anything it said about a repository or lets it write. A folder
+that isn't in a repository has nothing of git's to use (`rift show` and
+`rift places` read its files themselves), so there the refusal comes only
+where git would write (`rift apply`), or where git fails before it can say
+there's no repository (before 2.15 it doesn't know `--no-optional-locks`).
+What runs no git (`rift check`, `rift version`, `--help`) still answers.
+
+## Which git
+
+Rift works with git 2.17 and newer (Ubuntu 18.04's 2.17.1, Ubuntu 20.04's
+2.25.1, Debian 11's 2.30.2 and every git since), and answers the same on
+all of them, byte for byte: where an older git would answer one of Rift's
+reads otherwise, Rift asks it the way that gets the newest git's answer.
+
+| Before | that git | so Rift |
+|---|---|---|
+| 2.31 | doesn't know `rev-parse --path-format=absolute`, and prints it back as a line | also asks for the repository's common dir as git writes it (from where git ran), and makes that absolute itself as git does: links followed, every other part spelled as git spells it |
+| 2.25 | prints nothing for `rev-parse --show-toplevel` where there is no work tree (a `.git` folder, a bare repository) | says what 2.25 and newer say: "this operation must be run in a work tree" |
+| 2.19 | puts a file added with `git add -N` in the index as an empty one: staged, and changed from empty since | asks the diffs that compare the index for `--ita-invisible-in-index` (not in the index yet, and new against it), which 2.19 and newer do by themselves; never a diff from the last commit to the files, where those gits would leave the file out |
+| 2.36 | reads `core.fsmonitor` (from 2.16) as the path of a hook program, so the `false` Rift turned it off with would be run on every read | turns it off with an empty value, which every git reads as none |
+| 2.40 | counts `GIT_INTERNAL_SUPER_PREFIX` among a repository's own variables, and refuses most commands with it set | leaves it out of git's environment, as it does the others |
+| 2.45 | writes a commit's time in UTC with `+00:00` | writes `Z`, as 2.45 and newer do |
+
+Two things stay in each git's own words: why it refuses a patch (the message
+of `rift apply`'s `apply_failed` and of `rift patch`'s `why`: before 2.35
+"unrecognized input" for text with no patch in it), and why a folder with no
+work tree (a `.git` folder, a bare repository) is refused: "this operation
+must be run in a work tree", or from 2.38, where Rift tells git not to look
+for a bare repository it wasn't pointed at (`safe.bareRepository`), "cannot
+use bare repository" (2.38 to 2.43 say that of a `.git` folder too). Before
+2.38 git still finds such a bare repository inside a folder, and Rift
+refuses it the same way.
+
+Below 2.17 Rift refuses (`old_git`). `--no-optional-locks` (2.15) keeps
+every read from rewriting the index, and nothing an older git knows does
+the same; and 2.15, and 2.16 before 2.16.3, write a file moved in the work
+tree and added with `git add -N` into the status wrongly (only its old
+name, as a rename), which no other read puts right.
 
 ## Reviewed is staged
 
