@@ -478,6 +478,10 @@ mod tests {
         assert_eq!(rows("+-"), vec![(None, Some(0)), (Some(1), None)]);
         assert_eq!(rows("---+"), vec![(Some(0), Some(3)), (Some(1), None), (Some(2), None)]);
         assert_eq!(rows(""), vec![]);
+        // The note ends nothing, wherever it is: in the middle of a run of
+        // added lines too (nothing git writes, but a patch somebody made can).
+        assert_eq!(rows("--+\\+"), vec![(Some(0), Some(2)), (Some(1), Some(4))]);
+        assert_eq!(rows("-\\-+"), vec![(Some(0), Some(3)), (Some(2), None)]);
     }
 
     #[test]

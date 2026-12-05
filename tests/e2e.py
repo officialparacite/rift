@@ -1913,6 +1913,7 @@ try:
         nums = lambda first, last, fmt="{}": "".join(fmt.format(i) + "\n" for i in range(first, last + 1))
         write(f"{r}/f.txt", nums(1, 20))
         write(f"{r}/g.txt", nums(1, 30, "g{}"))
+        write(f"{r}/h.txt", nums(1, 30, "h{}"))
         write(f"{r}/blank.txt", "a\n\nb\n\nc\n")
         write(f"{r}/old.txt", nums(1, 10, "old {}"))
         write(f"{r}/src.txt", nums(1, 10, "source line {}"))
@@ -1928,9 +1929,10 @@ try:
         # The first commit: its subject has an accent.
         git(r, "commit", "-qm", "caf\u00e9: the first")
         # A signed commit (an ssh key: no gpg needed) with a copy of a
-        # changed file in it.
+        # changed file in it, and two changes ten lines apart in h.txt.
         write(f"{r}/src.txt", nums(1, 10, "source line {}").replace("line 5\n", "line five\n"))
         write(f"{r}/copy.txt", nums(1, 10, "source line {}"))
+        write(f"{r}/h.txt", nums(1, 30, "h{}").replace("h3\n", "H3\n").replace("h14\n", "H14\n"))
         git(r, "add", "-A")
         signed = shutil.which("ssh-keygen") is not None
         if signed:
@@ -1986,11 +1988,17 @@ try:
                     "apply.whitespace": "error"},
         }
         # git's environment: a -u that beats every -U, pathspecs taken as
-        # plain names or in any case, and messages in another language.
-        hostile_env = {**ENV, "GIT_DIFF_OPTS": "-u5", "GIT_LITERAL_PATHSPECS": "1", "GIT_ICASE_PATHSPECS": "1",
-                       "LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de"}
+        # plain names or in any case, and messages in another language (the
+        # person's own locale, so it exists, with LANGUAGE asking for German).
+        hostile_env = {**ENV, "GIT_DIFF_OPTS": "-u5", "GIT_LITERAL_PATHSPECS": "1", "GIT_ICASE_PATHSPECS": "1", "LANGUAGE": "de"}
+        if hostile_env.get("LC_ALL", "") in ("", "C", "POSIX"):
+            hostile_env.pop("LC_ALL", None)
+            if hostile_env.get("LANG", "") in ("", "C", "POSIX"):
+                hostile_env["LANG"] = "en_US.UTF-8"
         plain = os.path.join(top, "plain")
         write(f"{plain}/a.txt", "a\n")
+        english = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=plain, env=hostile_env, capture_output=True, text=True)
+        translated = "not a git repository" not in english.stderr.lower()
         text = os.path.join(top, "reply.txt")
         write(text, "- f.txt:6 six\n- caf\u00e9.txt:1 the accent\n- g.txt:14-14 far\n")
         ws_msg = os.path.join(top, "ws.json")
@@ -2061,6 +2069,7 @@ try:
             ["places", "--root", "<R>", "--text", text], ["grep", "--root", "<R>", "--find", "e"],
             ["grep", "--root", "<R>", "--find", "g", "--all"], ["grep", "--root", "<R>", "--find", "i", "--source", "todo"],
             ["grep", "--root", "<R>", "--find", "line", "--all", "--source", "show", "--rev", "HEAD~1"],
+            ["grep", "--root", "<R>", "--find", "h", "--all", "--source", "show", "--rev", "HEAD~1"],
             ["patch", "--root", "<R>", "--message", ws_msg], ["patch", "--root", "<R>", "--patch", ctx_patch],
             ["apply", "--root", "<R>", "--patch", ctx_patch, "--check"],
         ]
@@ -2120,8 +2129,12 @@ try:
         assert by_path(scans[("--source", "show", "--rev", "HEAD~1")])["copy.txt"]["old_path"] is None, "a copy is a new file"
         d = rift("diff", "--root", clean, "--path", "blank.txt")
         assert [(l["kind"], l["old"], l["new"]) for h in d["hunks"] for l in h["lines"]][:3] == [(" ", 1, 1), (" ", 2, 2), ("-", 3, None)], d["hunks"]
+        # Changes ten lines apart are two hunks, in the files and in a commit.
+        assert len(rift("diff", "--root", clean, "--path", "g.txt")["hunks"]) == 2
+        assert len(rift("diff", "--root", clean, "--path", "h.txt", "--source", "show", "--rev", "HEAD~1")["hunks"]) == 2
         print(f"    ({compared} answers and states compared; signed commit: {'yes' if signed else 'no, ssh-keygen missing'}; "
-              f"names in another case: {'yes' if case_sensitive else 'no, the folder ignores case'})")
+              f"names in another case: {'yes' if case_sensitive else 'no, the folder ignores case'}; "
+              f"git's own messages in German: {'yes' if translated else 'no, this git has no translations'})")
 
     ok("git settings in a repository's config and git's environment change nothing rift answers: scan, diff, show, places, grep, patch and apply, stage and discard --lines and their undos, exactly as with none", check_git_settings)
 
