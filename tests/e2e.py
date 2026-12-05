@@ -185,6 +185,73 @@ try:
 
     ok("diff: colours by what the code is, and marks only the words that changed", check_parts)
 
+    def check_words_at_the_end():
+        # A last line with no newline: git's "\ No newline at end of file"
+        # note comes right after it, between a change's removed lines and its
+        # added ones, and the lines still pair (as side by side shows them)
+        # and get their words marked.
+        r = os.path.join(TMP, "words-end")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        files = {
+            # The old last line had no newline: the note sits between the runs.
+            "between.txt": (b"a\nlet x = 1;", b"a\nlet x = 2;\n"),
+            # Two removed (the last with no newline), three added: 3|30, 4|40, 50 beside nothing.
+            "runs.txt": (b"x\nlet a = 3;\nlet b = 4;", b"x\nlet a = 30;\nlet b = 40;\nlet c = 50;\n"),
+            # Neither version ends with one: a note after each run.
+            "neither.txt": (b"a\nlet x = 1;", b"a\nlet x = 2;"),
+            # Only the new one lacks it: the note comes after the added run.
+            "after.txt": (b"a\nlet x = 1;\n", b"a\nlet x = 2;"),
+        }
+        for name, (head, _) in files.items():
+            with open(f"{r}/{name}", "wb") as fh:
+                fh.write(head)
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "first")
+        for name, (_, now) in files.items():
+            with open(f"{r}/{name}", "wb") as fh:
+                fh.write(now)
+
+        def marked(d, hunks=None):
+            out = []
+            for h in hunks if hunks is not None else d["hunks"]:
+                for l in h["lines"]:
+                    assert "".join(p["text"] for p in l["parts"]) == l["text"], l
+                    if l["kind"] in "+-":
+                        out.append((l["kind"], l["old"] if l["kind"] == "-" else l["new"], [p["text"] for p in l["parts"] if p["word"]]))
+            return out
+
+        want = {
+            "between.txt": [("-", 2, ["1"]), ("+", 2, ["2"])],
+            "runs.txt": [("-", 2, ["3"]), ("-", 3, ["4"]), ("+", 2, ["30"]), ("+", 3, ["40"]), ("+", 4, [])],
+            "neither.txt": [("-", 2, ["1"]), ("+", 2, ["2"])],
+            "after.txt": [("-", 2, ["1"]), ("+", 2, ["2"])],
+        }
+        for name, marks in want.items():
+            d = rift("diff", "--root", r, "--path", name, "--no-syntax")
+            assert any(l["kind"] == "\\" for h in d["hunks"] for l in h["lines"]), f"{name}: git's note is there"
+            assert marked(d) == marks, f"{name}: {marked(d)}"
+            # With its colours on too, and in what's left to review.
+            assert marked(rift("diff", "--root", r, "--path", name)) == marks, name
+            assert marked(rift("diff", "--root", r, "--path", name, "--source", "todo", "--no-syntax")) == marks, name
+            # No words asked for, none marked.
+            assert all(m == [] for _, _, m in marked(rift("diff", "--root", r, "--path", name, "--no-words"))), name
+        # Staged, and then a commit's own change.
+        git(r, "add", "-A")
+        assert marked(rift("diff", "--root", r, "--path", "between.txt", "--source", "staged", "--no-syntax")) == want["between.txt"]
+        git(r, "commit", "-qm", "second")
+        for name, marks in want.items():
+            assert marked(rift("diff", "--root", r, "--path", name, "--source", "show", "--rev", "HEAD", "--no-syntax")) == marks, name
+        # A change a message makes to a last line with no newline is marked
+        # the same way in the patch it shows.
+        msg = os.path.join(TMP, "words-end.json")
+        write(msg, json.dumps({"rift": 1, "places": [{"file": "neither.txt", "lines": [2, 2], "code": "let x = 2;", "replace_with": "let x = 3;"}]}))
+        p = rift("patch", "--root", r, "--message", msg, "--no-syntax")
+        assert "\\ No newline at end of file\n+let x = 3;" in p["patch"], p["patch"]
+        assert marked(None, p["files"][0]["hunks"]) == [("-", 2, ["2"]), ("+", 2, ["3"])], marked(None, p["files"][0]["hunks"])
+
+    ok("diff: a last line with no newline changed still pairs, and its changed words are marked (git's note between the runs or after them), in a patch too", check_words_at_the_end)
+
     def check_switches():
         plain = rift("diff", "--root", repo, "--path", "src/main.rs", "--no-syntax", "--no-words")
         for h in plain["hunks"]:

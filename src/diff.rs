@@ -126,34 +126,71 @@ fn span(text: &str) -> Option<(u32, u32)> {
     Some((if count == 0 { start + 1 } else { start }, count))
 }
 
-// ---------------------------------------------------------------- words
+// ---------------------------------------------------------------- side by side
 
-/// Which removed line goes with which added line, inside one hunk: a run of
-/// removed lines followed by a run of added ones, paired in order. Pairs are
-/// what the word-level marks are worked out from.
-pub fn pairs(h: &Hunk) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// A hunk's LINES as Rift's side by side shows them, row by row, each row
+/// (old, new) the lines' places in LINES (KIND says what each line is: ' ',
+/// '-', '+' or '\\'). An unchanged line is beside itself. Inside a change
+/// (a run of removed lines and the added lines right after it) the k-th
+/// removed line is beside the k-th added one, and a longer run's lines past
+/// the last pair are beside nothing (None). An unchanged line ends a change,
+/// and so does a removed line after added ones. git's "\ No newline at end
+/// of file" is a mark on the line above it, not a line between the runs: it
+/// ends nothing and has no row of its own.
+///
+/// The word marks pair lines this way (`pairs`), and so do line picks
+/// inside a change (review.rs), so a pair is the same pair everywhere.
+pub fn side_by_side<T>(lines: &[T], kind: impl Fn(&T) -> char) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut rows = Vec::with_capacity(lines.len());
     let mut i = 0usize;
-    while i < h.lines.len() {
-        if h.lines[i].kind != '-' {
-            i += 1;
-            continue;
+    while i < lines.len() {
+        match kind(&lines[i]) {
+            '-' | '+' => {}
+            ' ' => {
+                rows.push((Some(i), Some(i)));
+                i += 1;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
         }
-        let from = i;
-        while i < h.lines.len() && h.lines[i].kind == '-' {
+        let mut removed = Vec::new();
+        while i < lines.len() && matches!(kind(&lines[i]), '-' | '\\') {
+            if kind(&lines[i]) == '-' {
+                removed.push(i);
+            }
             i += 1;
         }
-        let removed = from..i;
-        let adds = i;
-        while i < h.lines.len() && h.lines[i].kind == '+' {
+        let mut added = Vec::new();
+        while i < lines.len() && matches!(kind(&lines[i]), '+' | '\\') {
+            if kind(&lines[i]) == '+' {
+                added.push(i);
+            }
             i += 1;
         }
-        let added = adds..i;
-        for (a, b) in removed.clone().zip(added.clone()) {
-            out.push((a, b));
+        for k in 0..removed.len().max(added.len()) {
+            rows.push((removed.get(k).copied(), added.get(k).copied()));
         }
     }
-    out
+    rows
+}
+
+// ---------------------------------------------------------------- words
+
+/// Which removed line goes with which added line, inside one hunk: the pairs
+/// side by side shows (`side_by_side`), even when git's no-newline note sits
+/// between a change's removed and added lines. Pairs are what the word-level
+/// marks are worked out from.
+pub fn pairs(h: &Hunk) -> Vec<(usize, usize)> {
+    side_by_side(&h.lines, |l| l.kind)
+        .into_iter()
+        .filter_map(|row| match row {
+            (Some(a), Some(b)) if a != b => Some((a, b)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Words are runs of letters, digits and underscores; everything else is one
@@ -404,6 +441,43 @@ mod tests {
         // More added than removed: only the ones that have a partner.
         let h2 = &parse("@@ -1,1 +1,3 @@\n-b\n+B\n+x\n+y\n")[0];
         assert_eq!(pairs(h2), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn pairs_across_gits_no_newline_note() {
+        // The old last line had no newline: git's note sits between the
+        // removed run and the added one, and the pairs go on across it.
+        let h = &parse("@@ -3,2 +3,3 @@\n-3\n-4\n\\ No newline at end of file\n+30\n+40\n+50\n")[0];
+        assert_eq!(h.lines[2].kind, '\\');
+        assert_eq!(pairs(h), vec![(0, 3), (1, 4)]);
+        assert_eq!(
+            side_by_side(&h.lines, |l| l.kind),
+            vec![(Some(0), Some(3)), (Some(1), Some(4)), (None, Some(5))],
+            "50 is beside nothing, and the note has no row"
+        );
+        // The new last line has none: the note comes after the added run.
+        let after = &parse("@@ -1,2 +1,2 @@\n-a\n-b\n+A\n+B\n\\ No newline at end of file\n")[0];
+        assert_eq!(pairs(after), vec![(0, 2), (1, 3)]);
+        // Neither has one: a note after each run.
+        let both = &parse("@@ -1 +1 @@\n-x = 1\n\\ No newline at end of file\n+x = 2\n\\ No newline at end of file\n")[0];
+        assert_eq!(pairs(both), vec![(0, 2)]);
+        // With context: the unchanged line ends the change, the note doesn't.
+        let ctx = &parse("@@ -1,3 +1,3 @@\n a\n-b\n-c\n\\ No newline at end of file\n+B\n+C\n\\ No newline at end of file\n")[0];
+        assert_eq!(pairs(ctx), vec![(1, 4), (2, 5)]);
+        assert_eq!(side_by_side(&ctx.lines, |l| l.kind)[0], (Some(0), Some(0)), "an unchanged line is beside itself");
+        // A note after an unchanged last line is no row either.
+        let last = &parse("@@ -1,2 +1,2 @@\n-a\n+A\n b\n\\ No newline at end of file\n")[0];
+        assert_eq!(side_by_side(&last.lines, |l| l.kind), vec![(Some(0), Some(1)), (Some(2), Some(2))]);
+    }
+
+    #[test]
+    fn an_unchanged_line_or_a_removed_line_after_added_ones_ends_a_change() {
+        let rows = |kinds: &str| side_by_side(&kinds.chars().collect::<Vec<_>>(), |c| *c);
+        assert_eq!(rows("- +"), vec![(Some(0), None), (Some(1), Some(1)), (None, Some(2))]);
+        assert_eq!(rows("-+-+"), vec![(Some(0), Some(1)), (Some(2), Some(3))]);
+        assert_eq!(rows("+-"), vec![(None, Some(0)), (Some(1), None)]);
+        assert_eq!(rows("---+"), vec![(Some(0), Some(3)), (Some(1), None), (Some(2), None)]);
+        assert_eq!(rows(""), vec![]);
     }
 
     #[test]

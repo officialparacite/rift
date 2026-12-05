@@ -14,6 +14,14 @@ compared after. Zero differences are allowed, except the fields a newer
 protocol adds, each listed in ALLOWED and reported when it was used (and only
 when the old answer hasn't them).
 
+A change whose old last line has no newline has git's "\\ No newline at end
+of file" note between its removed and added lines. The new rift pairs those
+lines across the note, as side by side shows them, and marks their changed
+words; b090310 let the note end the removed lines, so it paired and marked
+nothing there. In a diff's or a patch's answer, on exactly those lines (where
+the old one marked nothing), the parts may differ; each such pair is listed
+(MARKS) with the words the new one marks.
+
 Line picks inside a change (stage, unstage and discard with --lines, every
 set of a change's lines on small files) are compared the same way, and each
 result is also worked out here from git's own diff and the design: inside a
@@ -59,6 +67,7 @@ ALLOWED = {
     "undo.redo": "rift undo answers redo (contract 4)",
     "help": "the --help text and a bad --source's help name the new source and flag (contracts 3 and 6)",
     "split": "line picks that split a change put lines where the design pairs them, not in diff order (each checked against the design: SPLIT above)",
+    "marks": "a change whose removed lines end with git's no-newline note: its pairs' changed words are marked (each listed: MARKS above)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
 differences = []
@@ -104,6 +113,13 @@ def make_api(tmp):
     write(f"{r}/partly.txt", "".join(f"{i}\n" for i in range(1, 11)))
     write(f"{r}/crlf.txt", "one\r\ntwo\r\nthree\r\n")
     write(f"{r}/noeol.txt", "x\ny")
+    # A last line with no newline changed: git's note sits between the
+    # change's removed and added lines (lastline, lastlines, neither), or
+    # comes after the added ones only (eol-gone).
+    write(f"{r}/lastline.txt", "a\nlet x = 1;")
+    write(f"{r}/lastlines.rs", "fn f() {}\nlet a = 3;\nlet b = 4;")
+    write(f"{r}/neither.txt", "a\nlet x = 1;")
+    write(f"{r}/eol-gone.txt", "a\nlet x = 1;\n")
     write(f"{r}/q.sql", "-- old\nselect 1;\n-- gone\n")
     write(f"{r}/app.ts", "const x: number = 1;\nexport default x;\n")
     write(f"{r}/logo.png", bytes.fromhex("89504e470d0a1a0a") + b"\x00\x01binary\x00")
@@ -138,6 +154,10 @@ def make_api(tmp):
     git(r, "apply", "--cached", "--unidiff-zero", f"{tmp}/stage.diff")
     write(f"{r}/crlf.txt", "one\r\nTWO\r\nthree\r\nfour\r\n")
     write(f"{r}/noeol.txt", "x\ny\nz")
+    write(f"{r}/lastline.txt", "a\nlet x = 2;\n")
+    write(f"{r}/lastlines.rs", "fn f() {}\nlet a = 30;\nlet b = 40;\nlet c = 50;\n")
+    write(f"{r}/neither.txt", "a\nlet x = 2;")
+    write(f"{r}/eol-gone.txt", "a\nlet x = 2;")
     write(f"{r}/q.sql", "-- new\nselect 1;\n++ x\n")
     write(f"{r}/app.ts", "const x: number = 2; // changed\nexport default x;\nconsole.log(x);\n")
     write(f"{r}/with space.md", "a\n")
@@ -246,6 +266,71 @@ def normalize(out, bin_root=None):
     return text
 
 
+def word_pairs(kinds, across_note):
+    """The (removed, added) line pairs rift marks changed words on, in a
+    hunk whose lines are of these KINDS: each change's k-th removed line
+    with its k-th added one. ACROSS_NOTE: git's no-newline note is a mark on
+    its line and ends nothing (side by side, the new rift); without it, the
+    note ends a change's removed lines, so they pair with nothing (b090310)."""
+    out, i = [], 0
+    while i < len(kinds):
+        if kinds[i] != "-":
+            i += 1
+            continue
+        removed, added = [], []
+        while i < len(kinds) and (kinds[i] == "-" or (across_note and kinds[i] == "\\")):
+            if kinds[i] == "-":
+                removed.append(i)
+            i += 1
+        while i < len(kinds) and (kinds[i] == "+" or (across_note and kinds[i] == "\\")):
+            if kinds[i] == "+":
+                added.append(i)
+            i += 1
+        out += list(zip(removed, added))
+    return out
+
+
+def allow_marks(o, n, note):
+    """In a diff's or a patch's answer: the pairs only the new rift pairs
+    (git's no-newline note between a change's removed and added lines). On
+    those lines alone, where the old rift marked no word, the new answer's
+    parts are taken back to the old's, so anything else that differs still
+    shows; each pair taken back is listed (MARKS). Returns how many lines."""
+    def hunk_lists(j):
+        if not isinstance(j, dict):
+            return []
+        if j.get("kind") == "diff":
+            return [("", j.get("hunks") or [])]
+        if j.get("kind") == "patch":
+            return [(f.get("path", ""), f.get("hunks") or []) for f in j.get("files") or [] if isinstance(f, dict)]
+        return []
+
+    olds, news = hunk_lists(o), hunk_lists(n)
+    taken = 0
+    if len(olds) != len(news):
+        return 0
+    for (_, oh_list), (path, nh_list) in zip(olds, news):
+        if len(oh_list) != len(nh_list):
+            continue
+        for oh, nh in zip(oh_list, nh_list):
+            ol, nl = oh.get("lines") or [], nh.get("lines") or []
+            kinds = [l.get("kind") for l in nl]
+            if len(ol) != len(nl) or kinds != [l.get("kind") for l in ol]:
+                continue
+            for a, b in sorted(set(word_pairs(kinds, True)) - set(word_pairs(kinds, False))):
+                if any(p.get("word") for i in (a, b) for p in ol[i].get("parts") or []):
+                    continue
+                if all(nl[i].get("parts") == ol[i].get("parts") for i in (a, b)):
+                    continue
+                marks = lambda l: [p.get("text") for p in l.get("parts") or [] if p.get("word")]
+                print(f"MARKS {note}{' ' + path if path else ''}: -{nl[a].get('old')} {marks(nl[a])} | +{nl[b].get('new')} {marks(nl[b])}")
+                for i in (a, b):
+                    if nl[i].get("parts") != ol[i].get("parts"):
+                        nl[i]["parts"] = ol[i]["parts"]
+                        taken += 1
+    return taken
+
+
 def strip_allowed(old_out, new_out, note):
     """The new answer with the allowed newer fields taken out (or mapped back),
     as bytes again, only where the old answer hasn't them: an old rift that
@@ -257,6 +342,11 @@ def strip_allowed(old_out, new_out, note):
     except (json.JSONDecodeError, UnicodeDecodeError):
         return old_out, new_out
     changed = False
+    if old_out != new_out:
+        taken = allow_marks(o, n, note)
+        if taken:
+            allowed_used["marks"] += taken
+            changed = True
 
     def fix_error(e, was):
         nonlocal changed
@@ -927,6 +1017,7 @@ def main():
             "past": {"rift": 1, "places": [{"file": "notes.md", "lines": [99, 99], "code": "", "replace_with": "X"}]},
             "crlf": {"rift": 1, "places": [{"file": "crlf.txt", "lines": [2, 2], "code": "TWO", "replace_with": "deux\nzwei"}]},
             "noeol": {"rift": 1, "places": [{"file": "noeol.txt", "lines": [3, 3], "code": "z", "replace_with": "Z\nZZ"}]},
+            "lastline": {"rift": 1, "places": [{"file": "neither.txt", "lines": [2, 2], "code": "let x = 2;", "replace_with": "let x = 3;"}]},
             "odd": {"rift": 1, "places": [{"file": "tab\there.txt", "lines": [1, 1], "code": "t", "replace_with": "T"}]},
             "out": {"rift": 1, "places": [{"file": "../etc/hosts", "lines": [1, 1], "code": "x", "replace_with": "y"}]},
             "diff": {"rift": 1, "from": "Kiro", "root": api, "note": "why", "base": None,
@@ -951,7 +1042,7 @@ def main():
         read_cmds(old, new, "check no message", ["check"])
         # Patches: each changed file's own diff, forwards and backwards, and odd ones.
         for p in ["src/main.rs", "notes.md", "fresh.txt", "gone.txt", "renamed.txt", "edited-renamed.txt", "crlf.txt", "noeol.txt",
-                  "empty.txt", "script.sh", "tab\there.txt", "q.sql", "logo.png"]:
+                  "empty.txt", "script.sh", "tab\there.txt", "q.sql", "logo.png", "lastline.txt", "lastlines.rs", "neither.txt"]:
             out = run(new, ["diff", "--root", api, "--path", p, "--no-syntax"])[1]
             try:
                 patch = json.loads(out)["patch"]

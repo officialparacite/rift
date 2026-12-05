@@ -438,47 +438,27 @@ fn join(lines: Vec<(Vec<u8>, bool)>) -> Vec<u8> {
     out
 }
 
-/// The order a hunk's LINES are walked in when only some of them are picked.
-///
-/// Inside a change (a run of removed lines and the added lines right after
-/// it) the k-th removed line and the k-th added one are a pair, as Rift's
-/// side by side shows them, and the two halves of a pair are walked one
-/// after the other: the removed one first when OLD_FIRST (forward, which
-/// keeps what the old side has unless it's picked), else the added one
-/// first (revert, which keeps what the new side has). Where one run is
-/// longer, its lines past the last pair have nothing beside them and come
-/// after the pairs. An unchanged line ends a change, and so does a removed
-/// line after added ones. git's "\ No newline at end of file" is a mark on
-/// its line (`last`), not a line between them, so it ends nothing.
+/// The order a hunk's LINES are walked in when only some of them are picked:
+/// row by row as side by side shows them (`diff::side_by_side`: inside a
+/// change the k-th removed line beside the k-th added one, a longer run's
+/// last lines beside nothing after the pairs; git's no-newline note is a
+/// mark on its line here, `last`, so it ends nothing). The two halves of a
+/// pair are walked one after the other: the removed one first when
+/// OLD_FIRST (forward, which keeps what the old side has unless it's
+/// picked), else the added one first (revert, which keeps what the new side
+/// has).
 ///
 /// So a pair picked whole changes in its own place, a half picked alone
 /// goes right after the half that stays, and a change picked whole (or not
 /// at all) comes out exactly as the diff's own order puts it.
 fn paired(lines: &[RawLine], old_first: bool) -> Vec<usize> {
     let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].kind != b'-' && lines[i].kind != b'+' {
-            out.push(i);
-            i += 1;
-            continue;
+    for row in crate::diff::side_by_side(lines, |l| l.kind as char) {
+        match row {
+            (Some(old), Some(new)) if old != new => out.extend(if old_first { [old, new] } else { [new, old] }),
+            (Some(i), _) | (None, Some(i)) => out.push(i),
+            (None, None) => {}
         }
-        let del = i;
-        while i < lines.len() && lines[i].kind == b'-' {
-            i += 1;
-        }
-        let add = i;
-        while i < lines.len() && lines[i].kind == b'+' {
-            i += 1;
-        }
-        let pairs = (add - del).min(i - add);
-        for k in 0..pairs {
-            let (old, new) = (del + k, add + k);
-            out.extend(if old_first { [old, new] } else { [new, old] });
-        }
-        // The longer run's lines past the pairs, beside nothing.
-        out.extend(del + pairs..add);
-        out.extend(add + pairs..i);
     }
     out
 }
@@ -1575,5 +1555,35 @@ diff --git \"a/sp\\303\\251ce\" \"b/sp\\303\\251ce\"\n--- \"a/sp\\303\\251ce\"\n
         assert_eq!(revert(&new, &h, &at(&h, "-3,+3")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
         assert_eq!(forward(&old, &h, &at(&h, "+2")), b"a\r\nb\r\nB\r\nc\r\nd\r\n".to_vec());
         assert_eq!(forward(&old, &h, &at(&h, "-2,+2")), b"a\r\nB\r\nc\r\nd\r\n".to_vec());
+    }
+
+    #[test]
+    fn line_picks_pair_the_lines_the_word_marks_pair() {
+        // The same diff read both ways (for the panel's words, and for picks):
+        // the same lines are a pair, git's note between the runs or after them.
+        for diff in [
+            "@@ -2,2 +2,3 @@\n-2\n-3\n\\ No newline at end of file\n+20\n+30\n+40\n",
+            "@@ -2,2 +2,2 @@\n-2\n-3\n+20\n+30\n\\ No newline at end of file\n",
+            "@@ -3 +3 @@\n-c\n\\ No newline at end of file\n+C\n\\ No newline at end of file\n",
+            "@@ -1,4 +1,2 @@\n-a\n-b\n-c\n+A\n x\n",
+            "@@ -1,2 +1,4 @@\n-a\n+A\n+B\n+C\n x\n",
+        ] {
+            let shown = &crate::diff::parse(diff)[0];
+            let words: Vec<(u32, u32)> = crate::diff::pairs(shown)
+                .into_iter()
+                .map(|(a, b)| (shown.lines[a].old.unwrap(), shown.lines[b].new.unwrap()))
+                .collect();
+            let h = hunk_of(diff);
+            let walk = paired(&h[0].lines, true);
+            let mut picks = Vec::new();
+            for w in walk.windows(2) {
+                let (a, b) = (&h[0].lines[w[0]], &h[0].lines[w[1]]);
+                if a.kind == b'-' && b.kind == b'+' {
+                    picks.push((a.old.unwrap(), b.new.unwrap()));
+                }
+            }
+            assert!(!words.is_empty(), "{diff}");
+            assert_eq!(words, picks, "{diff}");
+        }
     }
 }
