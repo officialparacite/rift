@@ -213,6 +213,18 @@ index: all of them are reviewed). `rift diff --source diff` gives each
 changed line `reviewed`; in `staged` every changed line is `true`, in `todo`
 `false`, in a commit `null`.
 
+Each file also says `index`: the object the index holds for it, as `git
+status --porcelain=v2` gives it (its `hI`; git's all-zeros id for a file
+staged as deleted), or `null` for an untracked file (the index has no entry
+for it), a file in a merge conflict (the index holds its stages instead of
+one entry) and a commit's own files. It moves exactly when what's staged of
+the file does, so a panel that keeps each file's diff can tell from a scan
+alone which ones to read again after something else staged (lazygit, `git
+add -p`): two scans whose files say the same `index` (and the same counts)
+have the same staged content, even when git rewrote its index file in
+between (a `git status` refreshing it does, every few seconds in lazygit).
+`rift diff` says it in its `file` too.
+
 For `show`, the root's `commit` says `id`, `short`, `subject`, `author`,
 `when` and `parent` (its first parent's id, `null` for a repository's first
 commit), so a panel knows when it has reached the end. A `--rev` that names
