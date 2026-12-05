@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two rift binaries over the same repositories: every answer byte for byte.
 
-    python3 tests/compare.py --old PATH --new PATH [--keep]
+    python3 tests/compare.py --old PATH --new PATH [--keep] [--old-git GIT]
 
 Makes repositories with every kind of change the end-to-end tests make (new,
 deleted, renamed, binary, CRLF, no last newline, conflicts, staged and partly
@@ -43,6 +43,12 @@ design says, every time. The old one walked a change in diff order (every
 removed line before every added one), so its files or index may differ from
 the new one's only when the picks split a change (some of its lines, not
 all); each such case is listed (SPLIT) with what each gave.
+
+With --old-git the old binary runs that git (first on its PATH, with a HOME
+of its own), so one build given as both --old and --new shows what an older
+git changes in rift's answers: nothing, apart from the words git apply uses
+when it refuses a patch, which are that git's own (allowed and listed as
+APPLY). The repositories are made by this git either way.
 """
 import argparse
 import concurrent.futures
@@ -83,6 +89,7 @@ ALLOWED = {
     "index": "scan and diff: each file's index object (git status's hI; null for an untracked file, a conflict and a commit's files), checked against git's own status where the repository is read as it is (INDEX)",
     "commit.parents": "scan --source show: how many parents the commit has (checked against git's own rev-list)",
     "merge": "a merge read against its first parent: its files, hunks and grep finds, each checked against git's own diff of the first parent and the merge (MERGE above)",
+    "apply-words": "with --old-git: git apply's own words for a patch it refuses, as each git says them (APPLY above)",
 }
 allowed_used = {k: 0 for k in ALLOWED}
 # The index ids checked against git's own status (read commands only).
@@ -106,7 +113,17 @@ def write(path, data, mode=None):
         os.chmod(path, mode)
 
 
+# With --old-git: the old binary's own copy, and the folder of the git it runs.
+OLD_SIDE = {"bin": None, "git": None, "home": None}
+
+
 def run(bin_path, args, env=ENV):
+    if OLD_SIDE["git"] and bin_path == OLD_SIDE["bin"]:
+        # An older git reads neither GIT_CONFIG_GLOBAL nor GIT_CONFIG_SYSTEM
+        # (2.32): a HOME of its own, and no system config.
+        home = OLD_SIDE["home"]
+        env = {**env, "PATH": OLD_SIDE["git"] + os.pathsep + env.get("PATH", ""), "HOME": home,
+               "XDG_CONFIG_HOME": os.path.join(home, ".config"), "GIT_CONFIG_NOSYSTEM": "1"}
     r = subprocess.run([bin_path, *args], env=env, capture_output=True)
     return r.returncode, r.stdout
 
@@ -450,6 +467,19 @@ def strip_allowed(old_out, new_out, note, args=None):
             allowed_used["no_commit"] += 1
             changed = True
 
+    def apply_words(e, was):
+        """With --old-git, a refused patch's message is that git's own words."""
+        nonlocal changed
+        if (OLD_SIDE["git"] and isinstance(e, dict) and isinstance(was, dict) and e.get("code") == was.get("code") == "apply_failed"
+                and e.get("help") == was.get("help") and e.get("message") != was.get("message")):
+            print(f"APPLY {note}: older {was.get('message')!r} | this {e.get('message')!r}")
+            e["message"] = was.get("message")
+            allowed_used["apply-words"] += 1
+            changed = True
+
+    if isinstance(n, dict) and isinstance(o, dict):
+        apply_words(n, o)
+        apply_words(n.get("why"), o.get("why"))
     if isinstance(n, dict) and isinstance(o, dict) and note.startswith("grep") and o.get("code") == "git_failed" and n.get("code") == "no_commit":
         allowed_used["grep.no_commit"] += 1
         return old_out, old_out, False
@@ -1319,9 +1349,17 @@ def main():
     ap.add_argument("--old", required=True)
     ap.add_argument("--new", required=True)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--old-git", help="a git program for the old binary to run, first on its PATH (with --old and --new the same build: what that git changes)")
     a = ap.parse_args()
     old, new = os.path.abspath(a.old), os.path.abspath(a.new)
     tmp = tempfile.mkdtemp(prefix="rift-compare.")
+    if a.old_git:
+        # The old side by a path of its own, so the same build can be both.
+        os.makedirs(os.path.join(tmp, "old-side", "home"))
+        shutil.copy2(old, os.path.join(tmp, "old-side", "rift"))
+        old = os.path.join(tmp, "old-side", "rift")
+        OLD_SIDE.update(bin=old, git=os.path.dirname(os.path.abspath(a.old_git)), home=os.path.join(tmp, "old-side", "home"))
+        print(f"the old binary runs {subprocess.run([a.old_git, '--version'], capture_output=True, text=True).stdout.strip()}")
     try:
         api = make_api(tmp)
         initial = make_initial(tmp)
