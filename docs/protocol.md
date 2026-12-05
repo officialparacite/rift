@@ -228,7 +228,7 @@ reads otherwise, Rift asks it the way that gets the newest git's answer.
 | 2.31 | doesn't know `rev-parse --path-format=absolute`, and prints it back as a line | also asks for the repository's common dir as git writes it (from where git ran), and makes that absolute itself as git does: links followed, every other part spelled as git spells it |
 | 2.25 | prints nothing for `rev-parse --show-toplevel` where there is no work tree (a `.git` folder, a bare repository) | says what 2.25 and newer say: "this operation must be run in a work tree" |
 | 2.19 | puts a file added with `git add -N` in the index as an empty one: staged, and changed from empty since | asks the diffs that compare the index for `--ita-invisible-in-index` (not in the index yet, and new against it), which 2.19 and newer do by themselves; never a diff from the last commit to the files, where those gits would leave the file out |
-| 2.36 | reads `core.fsmonitor` (from 2.16) as the path of a hook program, so the `false` Rift turned it off with would be run on every read | turns it off with an empty value, which every git reads as none |
+| 2.36 | reads `core.fsmonitor` (from 2.16) as the path of a hook program, so `false` there names a program, which it runs on every read | turns it off with an empty value, which every git reads as none |
 | 2.40 | counts `GIT_INTERNAL_SUPER_PREFIX` among a repository's own variables, and refuses most commands with it set | leaves it out of git's environment, as it does the others |
 | 2.45 | writes a commit's time in UTC with `+00:00` | writes `Z`, as 2.45 and newer do |
 
