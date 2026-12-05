@@ -72,6 +72,9 @@ pub struct Commit {
     pub when: String,
     /// Its first parent; None for a repository's first commit.
     pub parent: Option<String>,
+    /// How many parents it has: none for a repository's first commit, one
+    /// for most, two or more for a merge.
+    pub parents: usize,
 }
 
 /// Which change Rift is looking at.
@@ -632,8 +635,12 @@ fn commit_of(repo: &Repo, rev: &str, out: Result<Out>) -> Result<Commit> {
         author: parts.next().unwrap_or("").to_string(),
         when: parts.next().unwrap_or("").to_string(),
         parent: None,
+        parents: 0,
     };
-    commit.parent = parts.next().unwrap_or("").split(' ').next().filter(|p| !p.is_empty()).map(str::to_string);
+    // %P: the parents' ids, one space between, the first parent first.
+    let parents: Vec<&str> = parts.next().unwrap_or("").split(' ').filter(|p| !p.is_empty()).collect();
+    commit.parent = parents.first().map(|p| p.to_string());
+    commit.parents = parents.len();
     Ok(commit)
 }
 
@@ -1009,6 +1016,33 @@ mod tests {
         // diff.interHunkContext says.
         for args in [&diff, &todo, &show, &staged] {
             assert!(args.contains(&"--inter-hunk-context=0".to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_says_how_many_parents_it_has_and_names_the_first() {
+        let repo = Repo {
+            name: "x".into(),
+            top: PathBuf::from("/x"),
+            branch: None,
+            initial: false,
+            upstream: false,
+            ahead: 0,
+            behind: 0,
+            head: None,
+            base: "HEAD".into(),
+        };
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        // `git show -s --format=%H%x00%h%x00%s%x00%an%x00%aI%x00%P`, as git writes it.
+        let answer = |parents: &str| -> Result<Out> {
+            Ok(Out { code: 0, out: format!("{c}\u{0}ccc\u{0}a subject\u{0}Test\u{0}2026-01-02T03:04:05Z\u{0}{parents}\n").into_bytes(), err: String::new() })
+        };
+        let (ab, bac) = (format!("{a} {b}"), format!("{b} {a} {c}"));
+        for (parents, first, n) in [("", None, 0), (a.as_str(), Some(&a), 1), (ab.as_str(), Some(&a), 2), (bac.as_str(), Some(&b), 3)] {
+            let commit = commit_of(&repo, "HEAD", answer(parents)).unwrap();
+            assert_eq!((commit.parent.as_ref(), commit.parents), (first, n), "{parents:?}");
+            assert_eq!((commit.id.as_str(), commit.short.as_str(), commit.subject.as_str()), (c.as_str(), "ccc", "a subject"));
+            assert_eq!((commit.author.as_str(), commit.when.as_str()), ("Test", "2026-01-02T03:04:05Z"));
         }
     }
 

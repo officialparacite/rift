@@ -318,9 +318,10 @@ try:
         write(f"{two}/a.txt", "a\nb\n")
         git(two, "commit", "-qam", "two")
         head = one_root("--root", two, "--source", "show")
-        assert head["commit"]["parent"] == root_id, head["commit"]
+        assert head["commit"]["parent"] == root_id and head["commit"]["parents"] == 1, head["commit"]
         older = one_root("--root", two, "--source", "show", "--rev", "HEAD~1")
         assert older["commit"]["id"] == root_id and older["commit"]["parent"] is None, older["commit"]
+        assert older["commit"]["parents"] == 0, older["commit"]
         for rev in ["HEAD~2", "HEAD~9", "main~2"]:
             bad = one_root("--root", two, "--source", "show", "--rev", rev)
             assert bad["ok"] is False and bad["error"]["code"] == "no_commit", (rev, bad)
@@ -335,7 +336,7 @@ try:
         one = one_root("--root", repo, "--source", "show", "--rev", "HEAD~1")
         assert one["error"]["code"] == "no_commit" and one["error"]["help"] == "it has 1 commit", one["error"]
 
-    ok("show: each commit names its parent, and a --rev past the first commit says so with the count", check_show_end)
+    ok("show: each commit names its parent and says how many it has, and a --rev past the first commit says so with the count", check_show_end)
 
     # ---------------------------------------------------------------- odd files
     def check_odd():

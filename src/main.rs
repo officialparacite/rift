@@ -359,6 +359,7 @@ fn scan_try(given: &str, source: &Source) -> Result<Value> {
         "source": source_json(source),
         "commit": commit.map(|c| json!({
             "id": c.id, "short": c.short, "subject": c.subject, "author": c.author, "when": c.when, "parent": c.parent,
+            "parents": c.parents,
         })),
         "files": files.iter().map(file_json).collect::<Vec<_>>(),
         "add": add,
