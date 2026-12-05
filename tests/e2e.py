@@ -8,6 +8,7 @@ own temp folder and removes it at the end.
     cargo build && python3 tests/e2e.py
     RIFT_BIN=target/release/rift python3 tests/e2e.py
 """
+import concurrent.futures
 import json
 import os
 import pty
@@ -2476,6 +2477,216 @@ try:
               f"git's own messages in German: {'yes' if translated else 'no, this git has no translations'})")
 
     ok("git settings in a repository's config and git's environment change nothing rift answers: scan, diff, show, places, grep, patch and apply, stage and discard --lines and their undos, exactly as with none", check_git_settings)
+
+    # git's variables that choose a repository, a work tree, an index or an
+    # object store (a git hook has some set for its own repository): each
+    # one pointing at another repository, rift still acts on the root it was
+    # given, answering exactly as with none, and leaves the other repository
+    # alone, byte for byte. The config given with git -c stays the person's.
+    def env_repos():
+        top = os.path.join(TMP2, "env")
+        r = os.path.join(top, "clean", "repo")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        nums = lambda first, last, fmt="{}": "".join(fmt.format(i) + "\n" for i in range(first, last + 1))
+        write(f"{r}/f.txt", nums(1, 10))
+        write(f"{r}/g.txt", nums(1, 5, "g{}"))
+        write(f"{r}/keep.txt", "keep\n")
+        write(f"{r}/sub/s.txt", "s\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "one")
+        write(f"{r}/h.txt", "h one\nh two\n")
+        write(f"{r}/f.txt", nums(1, 10).replace("\n5\n", "\nfive\n"))
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "two")
+        write(f"{r}/g.txt", nums(1, 5, "g{}").replace("g2\n", "G2\n"))
+        git(r, "commit", "-qam", "three")
+        # The root's own replacement of its second commit (another subject):
+        # git reads it unless told to look elsewhere for replacements.
+        mid = git(r, "rev-parse", "HEAD~1").strip()
+        x = git(r, "commit-tree", git(r, "rev-parse", "HEAD~1^{tree}").strip(), "-p", "HEAD~2", "-m", "two, as replaced").strip()
+        git(r, "replace", mid, x)
+        # What isn't committed: two changes in f.txt, g.txt staged and changed
+        # again, a new file, a change in a subfolder.
+        write(f"{r}/f.txt", nums(1, 10).replace("\n3\n", "\nthree\n").replace("\n5\n", "\nfive\n").replace("\n7\n", "\nseven\n"))
+        write(f"{r}/g.txt", nums(1, 5, "g{}").replace("g2\n", "G2\n").replace("g4\n", "G4\n"))
+        git(r, "add", "g.txt")
+        write(f"{r}/g.txt", nums(1, 5, "g{}").replace("g2\n", "G2\n").replace("g4\n", "G4\n") + "g6\n")
+        write(f"{r}/u.txt", "untracked\n")
+        write(f"{r}/sub/s.txt", "s changed\n")
+        # The other repository: its own files, commits, index, and a grafts
+        # and a shallow file that name the root's second commit.
+        o = os.path.join(top, "clean", "other")
+        os.makedirs(o)
+        git(o, "init", "-q", "-b", "main", ".")
+        for i in range(2):
+            write(f"{o}/o.txt", nums(1, i + 2, "o{}"))
+            git(o, "add", "-A")
+            git(o, "commit", "-qm", f"other {i}")
+        write(f"{o}/o.txt", "o staged\n")
+        git(o, "add", "-A")
+        write(f"{o}/f.txt", "the other's f\n")
+        write(f"{o}/.git/info/grafts", f"{mid}\n")
+        write(f"{o}/.git/shallow", f"{mid}\n")
+        return top, r, o
+
+    def check_git_environment():
+        top, clean, other = env_repos()
+        other_head = git(other, "rev-parse", "HEAD").strip()
+        text = os.path.join(top, "reply.txt")
+        write(text, "- f.txt:3 three\n- h.txt:1 the second commit's\n- o.txt:1 the other's\n")
+        m = os.path.join(top, "m.json")
+        write(m, json.dumps({"rift": 1, "places": [{"file": "f.txt", "lines": [7, 7], "code": "seven", "replace_with": "SEVEN"}]}))
+        p = os.path.join(top, "p.diff")
+        write(p, "--- a/keep.txt\n+++ b/keep.txt\n@@ -1 +1 @@\n-keep\n+kept\n")
+        excludes = os.path.join(top, "excludes")
+        write(excludes, "u.txt\n")
+
+        def values(o):
+            g = os.path.join(o, ".git")
+            return {
+                "GIT_DIR": g, "GIT_WORK_TREE": o, "GIT_IMPLICIT_WORK_TREE": "0", "GIT_COMMON_DIR": g,
+                "GIT_INDEX_FILE": os.path.join(g, "index"), "GIT_OBJECT_DIRECTORY": os.path.join(g, "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(g, "objects"), "GIT_GRAFT_FILE": os.path.join(g, "info", "grafts"),
+                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_REPLACE_REF_BASE": "refs/other-replace/", "GIT_SHALLOW_FILE": os.path.join(g, "shallow"),
+                "GIT_PREFIX": "sub/", "GIT_CONFIG": os.path.join(g, "config"),
+            }
+
+        # Each alone, the pair a hook has, GIT_DIR with no work tree, all at once.
+        sets = [[name] for name in values(other)] + [["GIT_DIR", "GIT_WORK_TREE"], ["GIT_DIR", "GIT_IMPLICIT_WORK_TREE"], list(values(other))]
+        # The variables change what git itself answers in the root (else this
+        # proves nothing): all but GIT_PREFIX, GIT_IMPLICIT_WORK_TREE alone
+        # (it only counts with GIT_DIR) and GIT_CONFIG (git config's own).
+        probes = [["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], ["status", "--porcelain=v2", "--branch"],
+                  ["ls-files", "-s"], ["show", "-s", "--format=%H %s | %P", "HEAD~1"], ["cat-file", "-t", other_head]]
+        plain_git = lambda env, args: subprocess.run(["git", *args], cwd=clean, env=env, capture_output=True, text=True)
+        effective = set()
+        for name, value in values(other).items():
+            env = {**ENV, name: value}
+            if any((lambda a, b: (a.returncode, a.stdout) != (b.returncode, b.stdout))(plain_git(ENV, args), plain_git(env, args)) for args in probes):
+                effective.add(name)
+        assert effective == set(values(other)) - {"GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE", "GIT_CONFIG"}, sorted(effective)
+
+        reads = [
+            ["scan", "--root", "<R>"], ["scan", "--root", "<R>", "--source", "todo"], ["scan", "--root", "<R>", "--source", "staged"],
+            ["scan", "--root", "<R>", "--source", "show"], ["scan", "--root", "<R>", "--source", "show", "--rev", "HEAD~1"],
+            ["scan", "--root", "<R>", "--source", "show", "--rev", "HEAD~2"], ["scan", "--root", "<R>", "--source", "show", "--rev", other_head],
+            ["scan", "--root", "<R>/sub"], ["diff", "--root", "<R>", "--path", "f.txt"], ["diff", "--root", "<R>", "--path", "g.txt", "--source", "staged"],
+            ["diff", "--root", "<R>", "--path", "g.txt", "--source", "todo"], ["diff", "--root", "<R>", "--path", "u.txt"],
+            ["diff", "--root", "<R>", "--path", "h.txt", "--source", "show", "--rev", "HEAD~1"],
+            ["diff", "--root", "<R>/sub", "--path", "sub/s.txt", "--no-syntax"], ["show", "--root", "<R>", "--path", "f.txt", "--lines", "2-3"],
+            ["places", "--root", "<R>", "--text", text], ["grep", "--root", "<R>", "--find", "e"],
+            ["grep", "--root", "<R>", "--find", "h", "--all", "--source", "show", "--rev", "HEAD~1"],
+            ["patch", "--root", "<R>", "--message", m], ["apply", "--root", "<R>", "--message", m, "--check"],
+            ["propose", "--root", "<R>", "--patch", p, "--from", "me"],
+        ]
+        steps = [
+            [["stage", "--root", "<R>", "--path", "f.txt", "--lines", "-3,+3"], ["scan", "--root", "<R>"], ["undo", "--root", "<R>", "--undo", "<UNDO>"],
+             ["scan", "--root", "<R>", "--source", "staged"]],
+            [["stage", "--root", "<R>", "--path", "f.txt", "--path", "u.txt"], ["stage", "--root", "<R>", "--path", "g.txt", "--unstage"],
+             ["scan", "--root", "<R>"], ["undo", "--root", "<R>", "--undo", "<UNDO>"], ["scan", "--root", "<R>", "--source", "todo"]],
+            [["discard", "--root", "<R>", "--path", "f.txt", "--lines", "-7,+7"], ["diff", "--root", "<R>", "--path", "f.txt"],
+             ["undo", "--root", "<R>", "--undo", "<UNDO>"]],
+            [["discard", "--root", "<R>", "--path", "g.txt"], ["scan", "--root", "<R>"], ["undo", "--root", "<R>", "--undo", "<UNDO>"],
+             ["stage", "--root", "<R>", "--path", "sub/s.txt", "--lines", "-1,+1", "--unstage"]],
+            [["apply", "--root", "<R>", "--message", m], ["diff", "--root", "<R>", "--path", "f.txt"],
+             ["apply", "--root", "<R>", "--patch", "<UNDO>", "--reverse"], ["scan", "--root", "<R>"]],
+        ]
+
+        def tree(d):
+            """Every file under D, .git included, by its bytes."""
+            out = {}
+            for base, _, names in os.walk(d):
+                for n in names:
+                    with open(os.path.join(base, n), "rb") as fh:
+                        out[os.path.relpath(os.path.join(base, n), d)] = fh.read()
+            return out
+
+        def state(r):
+            files = {k: v for k, v in tree(r).items() if not k.startswith(".git" + os.sep)}
+            return files, subprocess.run(["git", "ls-files", "-s", "-z"], cwd=r, env=ENV, capture_output=True).stdout
+
+        def copies(name):
+            run = os.path.join(top, "runs", name)
+            if os.path.exists(run):
+                shutil.rmtree(run)
+            r, o = os.path.join(run, "repo"), os.path.join(run, "other")
+            shutil.copytree(clean, r, symlinks=True)
+            shutil.copytree(other, o, symlinks=True)
+            return r, o
+
+        def plainly(out, r, o):
+            for spelled in sorted({r, os.path.realpath(r), o, os.path.realpath(o)}, key=len, reverse=True):
+                out = out.replace(spelled, "<O>" if spelled in (o, os.path.realpath(o)) else "<R>")
+            return re.sub(r"[^\"]*/rift-undo(-\d+)?/[A-Za-z0-9._-]+", "<UNDO>", out)
+
+        def one_run(name, env_of):
+            """Every read, then each sequence on fresh copies, with ENV_OF(other)
+            as rift's environment: the answers, the root's files and index
+            after each sequence, and whether the other repository was left
+            exactly as it was."""
+            answers, after, untouched = [], [], True
+            r, o = copies(f"{name}-reads")
+            before = tree(o)
+            for args in reads:
+                res = subprocess.run([BIN, *[a.replace("<R>", r) for a in args]], env=env_of(o), capture_output=True, text=True)
+                answers.append((res.returncode, plainly(res.stdout, r, o)))
+            untouched &= tree(o) == before
+            for k, seq in enumerate(steps):
+                r, o = copies(f"{name}-{k}")
+                before = tree(o)
+                undo = None
+                for args in seq:
+                    args = [(undo or "/no/undo/came") if a == "<UNDO>" else a.replace("<R>", r) for a in args]
+                    res = subprocess.run([BIN, *args], env=env_of(o), capture_output=True, text=True)
+                    try:
+                        undo = json.loads(res.stdout).get("undo") or undo
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+                    answers.append((res.returncode, plainly(res.stdout, r, o)))
+                after.append(state(r))
+                untouched &= tree(o) == before
+            return answers, after, untouched
+
+        want = one_run("clean", lambda o: ENV)
+        assert want[2], "nothing touches the other repository"
+        hostile = {"+".join(names): (lambda names: lambda o: {**ENV, **{n: values(o)[n] for n in names}})(names) for names in sets}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+            got = dict(zip(hostile, pool.map(lambda kv: one_run(kv[0], kv[1]), hostile.items())))
+        labels = [" ".join(a) for a in reads] + [" ".join(a) for seq in steps for a in seq]
+        wrong = []
+        for name, (answers, after, untouched) in got.items():
+            for label, w, g in zip(labels, want[0], answers):
+                if w != g:
+                    at = next((i for i, (x, y) in enumerate(zip(repr(w), repr(g))) if x != y), 0)
+                    wrong.append(f"{name}: rift {label}: from character {at}: none {repr(w)[max(0, at - 60):at + 120]} | set {repr(g)[max(0, at - 60):at + 120]}")
+            for k, (w, g) in enumerate(zip(want[1], after)):
+                if w != g:
+                    wrong.append(f"{name}: the root's files or index after sequence {k + 1} ({' then '.join(s[0] for s in steps[k])})")
+            if not untouched:
+                wrong.append(f"{name}: the other repository changed")
+        assert not wrong, f"{len(wrong)} differ from the run with none set:\n    " + "\n    ".join(wrong[:14])
+        # The run with none set saw the root: its answers are the root's.
+        answer = lambda args: json.loads(want[0][reads.index(args)][1])
+        c = answer(["scan", "--root", "<R>", "--source", "show", "--rev", "HEAD~1"])["roots"][0]["commit"]
+        assert c["subject"] == "two, as replaced" and c["parent"], c
+        e = answer(["scan", "--root", "<R>", "--source", "show", "--rev", other_head])["roots"][0]["error"]
+        assert e["code"] == "no_commit", "the other's commit isn't the root's"
+        files = {f["path"] for f in answer(["scan", "--root", "<R>"])["roots"][0]["files"]}
+        assert files == {"f.txt", "g.txt", "u.txt", "sub/s.txt"}, files
+        # git -c config stays the person's: an excludes file given through
+        # GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT counts, as in a config file.
+        r, _ = copies("config")
+        git(r, "config", "core.excludesFile", excludes)
+        in_config = subprocess.run([BIN, "scan", "--root", r], env=ENV, capture_output=True, text=True).stdout
+        git(r, "config", "--unset", "core.excludesFile")
+        assert "u.txt" not in in_config and "f.txt" in in_config, in_config
+        for env in ({**ENV, "GIT_CONFIG_PARAMETERS": f"'core.excludesFile'='{excludes}'"},
+                    {**ENV, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": excludes}):
+            assert subprocess.run([BIN, "scan", "--root", r], env=env, capture_output=True, text=True).stdout == in_config, env
+        print(f"    ({len(hostile)} sets of variables, {len(labels)} answers and {len(steps)} states each, against the run with none)")
+
+    ok("git's variables that choose a repository, a work tree, an index or objects (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY and the rest a hook can have), each pointing at another repository: every command still acts on the root it was given, and the other repository is left as it was; git -c config still counts", check_git_environment)
 
 finally:
     shutil.rmtree(TMP2, ignore_errors=True)

@@ -2,7 +2,9 @@
 //! program, never a library, so it behaves exactly as the person's own git
 //! does (their config, their hooks, their worktrees), except for the few
 //! settings that would change what git writes where Rift reads it: those are
-//! set back to git's defaults on every call (`PINS`, `UNSET`).
+//! set back to git's defaults on every call (`PINS`, `UNSET`). And the
+//! repository is always the one of the folder git runs in, whatever git's
+//! environment says (`UNSET`).
 use crate::err::{Code, Error, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -81,7 +83,49 @@ const PINS: &[&str] = &[
 /// would be a name of its own and match nothing) and GIT_ICASE_PATHSPECS (a
 /// name would match others that differ only in case, and git add or git
 /// checkout would take those too).
-const UNSET: &[&str] = &["GIT_DIFF_OPTS", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"];
+///
+/// And the ones that say which repository git works on: Rift always names
+/// its own, by the folder it runs git in, so the repository, work tree,
+/// index and objects are always that folder's, wherever Rift itself was
+/// started. A git hook (or a shell one of them started) has some of these
+/// set for its own repository: a partial commit's pre-commit hook has
+/// GIT_INDEX_FILE pointing at the commit's temporary index, a server's
+/// hooks have GIT_DIR=`.` (in any other folder, that folder), a pre-receive
+/// hook GIT_OBJECT_DIRECTORY at the push's quarantine. They are the
+/// variables `git rev-parse --local-env-vars` lists, the ones git itself
+/// takes out when it runs a command in another repository (a submodule's),
+/// and as git does there, the config given with `git -c`
+/// (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its GIT_CONFIG_KEY_n and
+/// GIT_CONFIG_VALUE_n) stays: it is the person's config, as their config
+/// files are. Also left as they are: GIT_CEILING_DIRECTORIES and
+/// GIT_DISCOVERY_ACROSS_FILESYSTEM (they only stop git's search for the
+/// folder's repository, never pick another), GIT_NAMESPACE (only the
+/// commands that serve a repository to others read it), GIT_QUARANTINE_PATH
+/// (it only forbids moving a ref, which Rift never does) and GIT_EXEC_PATH
+/// (which of git's own programs run).
+const UNSET: &[&str] = &[
+    "GIT_DIFF_OPTS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    // The repository, its work tree, its index and its objects.
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    // What the repository's history is made of: grafts, replacements, where
+    // a shallow clone's history stops.
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    // The hook's own folder inside its repository, and the file git config
+    // alone reads.
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+];
 
 /// A git command in CWD with Rift's pins (`PINS`) and environment: `UNSET`
 /// taken out, and git's messages in English, whatever the person's language
@@ -315,6 +359,31 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("LANGUAGE")), Some(&Some(OsStr::new("C"))));
         for name in ["GIT_DIFF_OPTS", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
             assert_eq!(envs.get(OsStr::new(name)), Some(&None), "{name} is taken out");
+        }
+        // Each of UNSET taken out, and nothing else changed but LANGUAGE.
+        for name in UNSET {
+            assert_eq!(envs.get(OsStr::new(name)), Some(&None), "{name} is taken out");
+        }
+        assert_eq!(envs.len(), UNSET.len() + 1, "{envs:?}");
+    }
+
+    #[test]
+    fn git_works_on_the_folders_own_repository_whatever_its_environment_says() {
+        // The variables git itself says are a repository's own (the ones it
+        // takes out to run a command in another repository) are all taken
+        // out, but the config given with `git -c`, which git keeps there too.
+        let out = git(Path::new("/"), &["rev-parse", "--local-env-vars"]).unwrap();
+        assert!(out.ok(), "{}", out.err);
+        let local: Vec<String> = out.text().lines().map(str::to_string).collect();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"] {
+            assert!(local.iter().any(|l| l == name), "git lists {name}: {local:?}");
+        }
+        let kept = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+        for name in &local {
+            assert_eq!(UNSET.contains(&name.as_str()), !kept.contains(&name.as_str()), "{name}");
+        }
+        for name in kept.iter().chain(&["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_EXEC_PATH"]) {
+            assert!(!UNSET.contains(name), "{name} is left as it is");
         }
     }
 
