@@ -203,6 +203,9 @@ try:
             "neither.txt": (b"a\nlet x = 1;", b"a\nlet x = 2;"),
             # Only the new one lacks it: the note comes after the added run.
             "after.txt": (b"a\nlet x = 1;\n", b"a\nlet x = 2;"),
+            # An unchanged line between a removed line and an added one: no
+            # change of its own pairs them, so neither has marks.
+            "apart.txt": (b"let x = 1;\nkeep\n", b"keep\nlet x = 2;\n"),
         }
         for name, (head, _) in files.items():
             with open(f"{r}/{name}", "wb") as fh:
@@ -227,10 +230,11 @@ try:
             "runs.txt": [("-", 2, ["3"]), ("-", 3, ["4"]), ("+", 2, ["30"]), ("+", 3, ["40"]), ("+", 4, [])],
             "neither.txt": [("-", 2, ["1"]), ("+", 2, ["2"])],
             "after.txt": [("-", 2, ["1"]), ("+", 2, ["2"])],
+            "apart.txt": [("-", 1, []), ("+", 2, [])],
         }
         for name, marks in want.items():
             d = rift("diff", "--root", r, "--path", name, "--no-syntax")
-            assert any(l["kind"] == "\\" for h in d["hunks"] for l in h["lines"]), f"{name}: git's note is there"
+            assert name == "apart.txt" or any(l["kind"] == "\\" for h in d["hunks"] for l in h["lines"]), f"{name}: git's note is there"
             assert marked(d) == marks, f"{name}: {marked(d)}"
             # With its colours on too, and in what's left to review.
             assert marked(rift("diff", "--root", r, "--path", name)) == marks, name
@@ -1920,7 +1924,7 @@ try:
         write(f"{r}/caf\u00e9.txt", "caf\u00e9\n")
         write(f"{r}/dir/in.txt", "in\n")
         write(f"{r}/ws.txt", "a\nb\nc\n")
-        write(f"{r}/ctx.txt", "x  \ny\n")
+        write(f"{r}/ctx.txt", "x y\nz\n")
         case_sensitive = not os.path.exists(f"{r}/F.TXT")
         if case_sensitive:
             write(f"{r}/ci.txt", "lower\n")
@@ -2003,8 +2007,10 @@ try:
         write(text, "- f.txt:6 six\n- caf\u00e9.txt:1 the accent\n- g.txt:14-14 far\n")
         ws_msg = os.path.join(top, "ws.json")
         write(ws_msg, json.dumps({"rift": 1, "places": [{"file": "ws.txt", "lines": [2, 2], "code": "b", "replace_with": "B  "}]}))
+        # Its context has two spaces where the file has one: refused, unless
+        # whitespace changes are ignored.
         ctx_patch = os.path.join(top, "ctx.diff")
-        write(ctx_patch, "--- a/ctx.txt\n+++ b/ctx.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+Y\n")
+        write(ctx_patch, "--- a/ctx.txt\n+++ b/ctx.txt\n@@ -1,2 +1,2 @@\n x  y\n-z\n+Z\n")
 
         def answer(r, args, env):
             p = subprocess.run([BIN, *[a.replace("<R>", r) for a in args]], env=env, capture_output=True, text=True)
@@ -2048,6 +2054,8 @@ try:
         assert " sub" not in git(one, "status", "--porcelain"), "diff.ignoreSubmodules hides the submodule"
         assert "\\303\\251" not in git(one, "diff", *raw, "HEAD", "--", "caf\u00e9.txt"), "core.quotePath=false writes the name as it is: " + git(one, "diff", *raw, "HEAD", "--", "caf\u00e9.txt")[:300]
         assert "\\303\\251" in git(clean, "diff", *raw, "HEAD", "--", "caf\u00e9.txt"), "else it's quoted"
+        lands = lambda r: subprocess.run(["git", "apply", "--check", ctx_patch], cwd=r, env=ENV, capture_output=True).returncode
+        assert (lands(clean), lands(one)) == (1, 0), "apply.ignoreWhitespace=change lands a patch whose spaces differ"
         wrong = []
         compared = 0
 

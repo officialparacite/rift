@@ -347,8 +347,14 @@ mod tests {
         for (key, value) in other {
             let file = git(&dir, &["config", "--local", "--get", key]).unwrap();
             assert_eq!(file.text().trim(), value, "{key} is in the repository's config");
-            let used = git(&dir, &["config", "--get", key]).unwrap();
-            assert_eq!(used.text().trim(), pinned[key], "{key}");
+            // Reads, writes and the runs with input alike.
+            for (how, used) in [
+                ("git", git(&dir, &["config", "--get", key]).unwrap()),
+                ("git_write", git_write(&dir, &["config", "--get", key]).unwrap()),
+                ("git_input", git_input(&dir, &["config", "--get", key], b"").unwrap()),
+            ] {
+                assert_eq!(used.text().trim(), pinned[key], "{key} through {how}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
