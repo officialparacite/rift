@@ -1440,7 +1440,15 @@ def main():
         write(text, ("- `src/main.rs:2` \u2014 off by one\n- notes.md:1-3: these\n- missing.rs:4 none\n"
                      "see [x](src/lib.rs#L5-L9) and app.ts:1:3 at 10:30, https://x.dev/a.rs:12\n"
                      f"{api}/notes.md:2 whole path\nsub/deep/c.js:2 in history\na.txt:1 both\n"
-                     "src/app.ts:1 in plain\nnotes.md:1-3: again\n"))
+                     "src/app.ts:1 in plain\nnotes.md:1-3: again\n"
+                     # Notes whose end is junk, brackets that open or close
+                     # nothing among it, a place in brackets, and lines almost
+                     # like a Python traceback's frames: each answers as it did.
+                     "    at f (src/lib.rs:11:5)\n(see) src/lib.rs:12\n(src/lib.rs:13 is wrong)\nsrc/lib.rs:14 x)\n"
+                     "src/lib.rs:15 a > b >\nsrc/lib.rs:16 ends (\n<src/lib.rs:17>\n[src/lib.rs:18] ()\nsrc/lib.rs:19 x (-) \u2014\n"
+                     '  File "notes.md" line 2, in f\n  file "notes.md", line 2\n  Files "notes.md", line 2\n'
+                     '  File  "notes.md", line 2\n  File "notes.md", line 2x\n  File "notes.md", line 0\n'
+                     "  File notes.md:4, in f\n"))
         read_cmds(old, new, "places", ["places", "--root", api, "--text", text])
         read_cmds(old, new, "places", ["places", "--root", api, "--root", plain, "--root", history, "--text", text])
         read_cmds(old, new, "places", ["places", "--root", sub, "--root", plain, "--text", text])

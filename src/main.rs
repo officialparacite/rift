@@ -1541,11 +1541,11 @@ mod tests {
         assert_eq!(note("app.ts:12 returns Map<K, V> \u{2014}"), Value::from("returns Map<K, V>"));
         assert_eq!(note("app.ts:12 a (b (c)"), Value::from("a (b (c)"));
         assert_eq!(note("app.ts:12 see <b>x</b>"), Value::from("see <b>x</b>"));
+        assert_eq!(note("    at f (x) (src/x.js:12:5)"), Value::from("at f (x)"));
         // The brackets left around a place, a pair with nothing in it, one
         // with junk alone, one that opens nothing, and a note wrapped whole
         // are trimmed as before.
         assert_eq!(note("    at f (src/x.js:12:5)"), Value::from("at f"));
-        assert_eq!(note("    at f (x) (src/x.js:12:5)"), Value::from("at f (x)"));
         assert_eq!(note("(see) app.ts:12"), Value::from("see"));
         assert_eq!(note("(app.ts:12 is wrong)"), Value::from("is wrong"));
         assert_eq!(note("<app.ts:12>"), Value::Null);
@@ -1555,6 +1555,9 @@ mod tests {
         assert_eq!(note("app.ts:12 a > b >"), Value::from("a > b"));
         assert_eq!(note("app.ts:12 ends ("), Value::from("ends"));
         assert_eq!(note("app.ts:12 a <- b"), Value::from("a <- b"));
+        // Each kind of bracket pairs on its own: a ] closes no (.
+        assert_eq!(note("app.ts:12 x (a] b)"), Value::from("x (a] b)"));
+        assert_eq!(note("app.ts:12 x [a) b]"), Value::from("x [a) b]"));
         // One pass, however long the line.
         let deep = format!("app.ts:12 f{}x{}", "(".repeat(100_000), ")".repeat(100_000));
         assert_eq!(note(&deep), Value::from(&deep["app.ts:12 ".len()..]));
@@ -1583,6 +1586,10 @@ mod tests {
         assert_eq!(at("`File \"app.py\", line 6, in f`"), one("app.py", 6));
         assert_eq!(at("ERROR: File \"app.py\", line 6, in f"), one("app.py", 6));
         assert_eq!(at("a.rs:1 and File \"app.py\", line 2."), vec![(vec!["a.rs".to_string()], 1, 1), (vec!["app.py".to_string()], 2, 2)]);
+        // A frame is read whole: what looks like a place inside its name is
+        // the name's, and the next frame on the line is its own.
+        assert_eq!(at("  File \"a.py:3\", line 2, in f"), one("a.py:3", 2));
+        assert_eq!(at("File \"a.py\", line 1, File \"b.py\", line 2"), vec![(vec!["a.py".to_string()], 1, 1), (vec!["b.py".to_string()], 2, 2)]);
         // Not Python's frames.
         for line in [
             "  File app.py, line 2",

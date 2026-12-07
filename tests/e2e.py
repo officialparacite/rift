@@ -632,11 +632,19 @@ try:
             assert got[0]["roots"][0]["repo"]["top"] == real, (repr(end), got[0])
             for g, w in zip(got, want):
                 assert as_plain(g) == w, (repr(end), g, w)
-            # Staged and taken back there, as git sees it.
+            # Staged and taken back there, as git sees it, and thrown away and
+            # put back; the repository beside it whose name is the trimmed one
+            # ("x") is never touched (trimmed, rift staged and threw away there).
+            beside = (open(f"{plain}/a.txt").read(), git(plain, "status", "--porcelain"))
             staged = rift("stage", "--root", r, "--path", "a.txt")
             assert git(r, "diff", "--cached", "--name-only") == "a.txt\n", repr(end)
             rift("undo", "--root", r, "--undo", staged["undo"])
             assert git(r, "diff", "--cached", "--name-only") == "", repr(end)
+            thrown = rift("discard", "--root", r, "--path", "a.txt")
+            assert open(f"{r}/a.txt").read() == "one\ntwo\nthree\n", repr(end)
+            rift("undo", "--root", r, "--undo", thrown["undo"])
+            assert open(f"{r}/a.txt").read() == "one\nTWO\nthree\n", repr(end)
+            assert (open(f"{plain}/a.txt").read(), git(plain, "status", "--porcelain")) == beside, repr(end)
         # A whole path through such a folder is a place too.
         write(text, f"{tops}/x /sub/b.txt:1 by its whole path\n")
         got = [(p["top"], p["file"], p["note"]) for p in rift("places", "--root", f"{tops}/x ", "--text", text)["places"]]
@@ -646,7 +654,7 @@ try:
         sep = make("sep", store=os.path.join(tops, "store "))
         assert one_root("--root", sep)["repo"]["name"] == "store ", one_root("--root", sep)["repo"]
 
-    ok("a repository whose top folder's name ends in a space (or a tab, a no-break space, a CR) reads as any other: every view, its places, staging and undo", check_odd_tops)
+    ok("a repository whose top folder's name ends in a space (or a tab, a no-break space, a CR) reads as any other: every view, its places, staging, throwing away and undo, and the repository beside it with the trimmed name is never touched", check_odd_tops)
 
     # ---------------------------------------------------------------- folders that aren't repos
     def check_plain_folder():
