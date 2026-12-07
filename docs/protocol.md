@@ -364,16 +364,19 @@ opens what it talks about, with nothing for the agent to learn:
 | `src/app.ts:12:5` | line 12 (the column is dropped) |
 | `src/app.ts(12,5)`, `src/app.ts(12)` | line 12, as some compilers write it |
 | `at f (src/x.js:12:5)` | line 12, out of a stack trace |
+| `File "src/app.py", line 12, in f` | line 12, out of a Python traceback |
 | `src/app.ts#L12-L20` | lines 12 to 20, as a link writes it |
 
 A place is kept only when that file is in one of the `--root` folders (a
 whole path inside one is fine); a name may have a colon in it
 (`odd:name.ts:12`) or spaces (`my file.ts:12`: the words before a name are
-tried as part of it, up to three). The rest of its line is its note, so
-`- src/app.ts:12 — off by one` is line 12 with the note "off by one": the
-marks and brackets around the place are left out, but a bracket the note
-itself opens and closes stays, so `at Object.<anonymous> (src/x.js:12:5)`
-has the note "at Object.<anonymous>". Times
+tried as part of it, up to three; a Python frame's name is what its quotes
+hold). The rest of its line is its note, so `- src/app.ts:12 — off by one`
+is line 12 with the note "off by one", and a Python frame's note is "in f":
+the marks and brackets around the place are left out, but a bracket the
+note itself opens and closes stays, so
+`at Object.<anonymous> (src/x.js:12:5)` has the note "at Object.<anonymous>"
+and `File "app.py", line 3, in <module>` has "in <module>". Times
 (`10:30`), addresses (`localhost:8080`), links (`https://…`), Windows paths
 (`C:\x\y.ts:12`) and words before a colon aren't places. The same place
 named twice is one; a line past the file's end is kept as written, and

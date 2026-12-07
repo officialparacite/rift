@@ -1199,6 +1199,16 @@ fn spots(line: &str) -> Vec<Spot> {
             continue;
         }
         let Some(start) = from.take() else { continue };
+        // A Python traceback's frame: `File "app.py", line 12, in f`.
+        if &line[start..i] == "File" {
+            if let Some((file, n, end)) = python_frame(line, i) {
+                out.push(Spot { names: vec![(file, start)], first: n, last: n, end });
+                while chars.peek().is_some_and(|&(j, _)| j < end) {
+                    chars.next();
+                }
+                continue;
+            }
+        }
         let mut word = line[start..i].trim_end_matches(['.', ':', '!', '?']);
         let mut end = start + word.len();
         // `app.ts(12,5)`: a name with its line (and column) in brackets.
@@ -1240,6 +1250,27 @@ fn spots(line: &str) -> Vec<Spot> {
         words.push((start, end));
     }
     out
+}
+
+/// A Python traceback's frame, after its word `File` (which ends at I):
+/// ` "NAME", line N`, as Python writes each one (`File "app.py", line 12,
+/// in f`, and a syntax error's `File "app.py", line 12`). The name is what
+/// the quotes hold, spaces and all: the format says it is a file, so it
+/// needs no dot or slash, but an empty one, a Windows path and line 0 are
+/// no place, as in the other forms. Then its line, and where the number
+/// ends (a letter right after it makes it no line number of Python's).
+fn python_frame(line: &str, i: usize) -> Option<(String, u32, usize)> {
+    const LINE: &str = "\", line ";
+    let rest = line[i..].strip_prefix(" \"")?;
+    let close = rest.find(LINE)?;
+    let name = &rest[..close];
+    let after = &rest[close + LINE.len()..];
+    let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
+    if name.is_empty() || name.contains('\\') || after[digits..].starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let n = after[..digits].parse::<u32>().ok().filter(|&n| n > 0)?;
+    Some((name.to_string(), n, i + " \"".len() + close + LINE.len() + digits))
 }
 
 /// FILE as written at START, and with each of the (up to three) words
@@ -1529,6 +1560,59 @@ mod tests {
         assert_eq!(note(&deep), Value::from(&deep["app.ts:12 ".len()..]));
         let stray = format!("app.ts:12 x{}", ")".repeat(200_000));
         assert_eq!(note(&stray), Value::from("x"));
+    }
+
+    #[test]
+    fn reads_the_frames_of_a_python_traceback() {
+        let at = |line: &str| {
+            spots(line).into_iter().map(|s| (s.names.into_iter().map(|(n, _)| n).collect::<Vec<_>>(), s.first, s.last)).collect::<Vec<_>>()
+        };
+        let one = |name: &str, n: u32| vec![(vec![name.to_string()], n, n)];
+        assert_eq!(at("  File \"/x/app.py\", line 2, in f"), one("/x/app.py", 2));
+        assert_eq!(at("  File \"app.py\", line 1"), one("app.py", 1), "a syntax error's frame");
+        assert_eq!(at("  File \"app.py\", line 3, in <module>"), one("app.py", 3));
+        // The quotes say where the name ends: spaces in it, no words
+        // before it, a quote in it (up to `", line `), no dot needed.
+        assert_eq!(at("  File \"my app.py\", line 4, in g"), one("my app.py", 4));
+        assert_eq!(at("File \"a\"b.py\", line 7, in f"), one("a\"b.py", 7));
+        assert_eq!(at("  File \"bin/tool\", line 8"), one("bin/tool", 8));
+        assert_eq!(at("  File \"Makefile\", line 9"), one("Makefile", 9));
+        // An exception group's frames, one in backticks, one after a log's
+        // words, and a place beside one.
+        assert_eq!(at("  |   File \"pkg/mod.py\", line 5, in h"), one("pkg/mod.py", 5));
+        assert_eq!(at("`File \"app.py\", line 6, in f`"), one("app.py", 6));
+        assert_eq!(at("ERROR: File \"app.py\", line 6, in f"), one("app.py", 6));
+        assert_eq!(at("a.rs:1 and File \"app.py\", line 2."), vec![(vec!["a.rs".to_string()], 1, 1), (vec!["app.py".to_string()], 2, 2)]);
+        // Not Python's frames.
+        for line in [
+            "  File app.py, line 2",
+            "  File \"app.py\" line 2",
+            "  file \"app.py\", line 2",
+            "  Files \"app.py\", line 2",
+            "  TheFile \"app.py\", line 2",
+            "  File  \"app.py\", line 2",
+            "  File\"app.py\", line 2",
+            "  File \"app.py\", line 2x",
+            "  File \"app.py\", line 0",
+            "  File \"app.py\", line",
+            "  File \"app.py\", line x",
+            "  File \"app.py\", line 99999999999",
+            "  File \"\", line 2",
+            "  File \"C:\\x\\app.py\", line 2",
+        ] {
+            assert!(at(line).is_empty(), "{line}: {:?}", at(line));
+        }
+        // The note is the rest: the function, or nothing.
+        let note = |line: &str| note_of(line, &spots(line));
+        assert_eq!(note("  File \"/x/app.py\", line 2, in f"), Value::from("in f"));
+        assert_eq!(note("  File \"app.py\", line 1"), Value::Null);
+        assert_eq!(note("  File \"app.py\", line 3, in <module>"), Value::from("in <module>"));
+        assert_eq!(note("  |   File \"pkg/mod.py\", line 5, in h"), Value::from("in h"));
+        assert_eq!(note("`File \"app.py\", line 6, in <lambda>`"), Value::from("in <lambda>"));
+        assert_eq!(note("  File \"my app.py\", line 4, in g"), Value::from("in g"));
+        // Where each frame starts and ends, for the note.
+        let s = spots("  File \"app.py\", line 12, in f");
+        assert_eq!((s[0].start(), s[0].end), (2, 24));
     }
 }
 

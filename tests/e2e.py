@@ -2243,6 +2243,69 @@ try:
 
     ok("places: a note keeps a bracket at its end that closes one it opened (at Object.<anonymous>, (twice)); the brackets around a place stay out", check_places_note_brackets)
 
+    def check_places_python():
+        # A Python traceback's frames are places, as other stack frames are:
+        # the file (as written, or a whole path inside the root), the line,
+        # and the rest of the line as the note ("in main"). A file outside the
+        # root or not there, and Python's own made-up names, are no places;
+        # the same frame twice is one.
+        r = review_repo("places-python")
+        write(f"{r}/app.py", "".join(f"line {i}\n" for i in range(1, 9)))
+        write(f"{r}/pkg/mod.py", "a\nb\nc\n")
+        write(f"{r}/my app.py", "m\n")
+        outside = os.path.join(TMP2, "outside.py")
+        write(outside, "o\n")
+        text = os.path.join(TMP2, "traceback.txt")
+        write(text, (
+            "Traceback (most recent call last):\n"
+            f'  File "{r}/app.py", line 8, in <module>\n'
+            "    main()\n"
+            '  File "pkg/mod.py", line 2, in main\n'
+            "    return f(0)\n"
+            "           ^^^^\n"
+            '  File "pkg/mod.py", line 2, in main\n'
+            '  File "my app.py", line 1, in f\n'
+            '  File "<frozen runpy>", line 88, in _run_code\n'
+            f'  File "{outside}", line 1, in g\n'
+            '  File "gone.py", line 3, in h\n'
+            '  |   File "app.py", line 4, in grouped\n'
+            "ZeroDivisionError: division by zero\n"
+            '  File "app.py", line 2\n'
+            "    def f(\n"
+            "         ^\n"
+            "SyntaxError: '(' was never closed\n"
+            '  File "app.py" line 5, in f\n'
+            '  File "app.py", line 6x\n'
+        ))
+        out = rift("places", "--root", r, "--text", text)
+        got = [(p["file"], p["lines"], p["note"]) for p in out["places"]]
+        assert got == [
+            ("app.py", [8, 8], "in <module>"),
+            ("pkg/mod.py", [2, 2], "in main"),
+            ("my app.py", [1, 1], "in f"),
+            ("app.py", [4, 4], "in grouped"),
+            ("app.py", [2, 2], None),
+        ], got
+        assert all(p["root"] == p["top"] == os.path.realpath(r) for p in out["places"]), out
+        # From a subfolder of the repository, a name relative to it, as the
+        # other forms are read.
+        write(text, '  File "mod.py", line 3, in k\n')
+        out = rift("places", "--root", f"{r}/pkg", "--text", text)
+        got = [(p["root"], p["top"], p["file"], p["lines"], p["note"]) for p in out["places"]]
+        assert got == [(os.path.realpath(f"{r}/pkg"), os.path.realpath(r), "pkg/mod.py", [3, 3], "in k")], got
+        # And a traceback as this Python writes one (in plain text, as a
+        # terminal's copy has it).
+        real = review_repo("places-python-real")
+        write(f"{real}/app.py", "def f(x):\n    return 1 / x\n\n\ndef main():\n    return f(0)\n\n\nmain()\n")
+        plain = {k: v for k, v in ENV.items() if k != "FORCE_COLOR"}
+        ran = subprocess.run([sys.executable, "app.py"], cwd=real, env={**plain, "PYTHON_COLORS": "0", "NO_COLOR": "1"}, capture_output=True, text=True)
+        assert ran.returncode == 1 and ran.stderr.startswith("Traceback (most recent call last):"), ran.stderr
+        write(text, ran.stderr)
+        got = [(p["file"], p["lines"], p["note"]) for p in rift("places", "--root", real, "--text", text)["places"]]
+        assert got == [("app.py", [9, 9], "in <module>"), ("app.py", [6, 6], "in main"), ("app.py", [2, 2], "in f")], (got, ran.stderr)
+
+    ok("places: a Python traceback's frames (File \"app.py\", line 2, in f): the file, the line and the note, as other stack frames; Python's made-up names, files outside the root or not there are none", check_places_python)
+
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
         assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"
