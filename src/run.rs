@@ -343,11 +343,7 @@ pub fn git_input<S: AsRef<OsStr>>(cwd: &Path, args: &[S], input: &[u8]) -> Resul
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::new(Code::NoGit, "git isn't installed, or isn't on PATH")
-                .help("Rift reads repositories by running git itself"))
-        }
-        Err(e) => return Err(Error::new(Code::GitFailed, format!("can't run git: {e}")).at(cwd.display().to_string())),
+        Err(e) => return Err(not_started(cwd, e)),
     };
     // Written from a thread of its own, so a big input can't fill the pipe
     // while git is waiting to be read.
@@ -385,13 +381,24 @@ fn at(mut cmd: Command, cwd: &Path, write: bool) -> Result<Out> {
             out: o.stdout,
             err: String::from_utf8_lossy(&o.stderr).into_owned(),
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::new(
-            Code::NoGit,
-            "git isn't installed, or isn't on PATH",
-        )
-        .help("Rift reads repositories by running git itself")),
-        Err(e) => Err(Error::new(Code::GitFailed, format!("can't run git: {e}")).at(cwd.display().to_string())),
+        Err(e) => Err(not_started(cwd, e)),
     }
+}
+
+/// Why git didn't start in CWD. A folder that isn't there stops it just as
+/// a git that isn't there does (the system says "no such file" for both), so
+/// the folder is looked at first: one gone since Rift found it, or a top git
+/// named that isn't there, is said as `folder` says it, and only a git that
+/// can't be found is `no_git`.
+fn not_started(cwd: &Path, e: std::io::Error) -> Error {
+    if !cwd.is_dir() {
+        let what = if cwd.exists() { "not a folder" } else { "no such folder" };
+        return Error::new(Code::NoFolder, format!("{what}: {}", cwd.display()));
+    }
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return Error::new(Code::NoGit, "git isn't installed, or isn't on PATH").help("Rift reads repositories by running git itself");
+    }
+    Error::new(Code::GitFailed, format!("can't run git: {e}")).at(cwd.display().to_string())
 }
 
 /// Fails with git's own reason. `what` names the step, for the message.
@@ -612,5 +619,32 @@ mod tests {
         assert!(pins.contains(&"core.fsmonitor="), "{pins:?}");
         let out = git(Path::new("/"), &["config", "--bool", "--get", "core.fsmonitor"]).unwrap();
         assert_eq!(out.text().trim(), "false", "{}", out.err);
+    }
+
+    #[test]
+    fn a_folder_that_isnt_there_is_said_so_and_not_taken_for_a_missing_git() {
+        // git can't start in a folder that isn't there (gone since Rift
+        // found it, or a top git named that isn't), and the system says "no
+        // such file" for that as for a git that isn't there: each runner
+        // says it of the folder.
+        let gone = std::env::temp_dir().join(format!("rift-gone-{} x ", crate::patch::unique()));
+        let each = |dir: &Path| [git(dir, &["status"]), git_write(dir, &["status"]), git_input(dir, &["status"], b"")];
+        for e in each(&gone) {
+            let e = e.err().expect("git can't start there");
+            assert_eq!((e.code, e.message.as_str(), e.help.as_deref()), (Code::NoFolder, format!("no such folder: {}", gone.display()).as_str(), None));
+        }
+        // Where the folder was, a file.
+        std::fs::write(&gone, "x").unwrap();
+        for e in each(&gone) {
+            let e = e.err().expect("git can't start there");
+            assert_eq!((e.code, e.message), (Code::NoFolder, format!("not a folder: {}", gone.display())));
+        }
+        std::fs::remove_file(&gone).unwrap();
+        // A folder that is there: git runs.
+        std::fs::create_dir(&gone).unwrap();
+        for out in each(&gone) {
+            assert!(out.is_ok(), "{:?}", out.err().map(|e| e.message));
+        }
+        std::fs::remove_dir(&gone).unwrap();
     }
 }

@@ -167,13 +167,16 @@ fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
         return Err(Error::new(Code::GitFailed, format!("git rev-parse: {why}")).at(dir.display().to_string()));
     }
     let text = out.text();
-    let lines: Vec<&str> = text.lines().collect();
+    // Each line as git wrote it, up to its newline and no further: a
+    // folder's name can end in a space (or a tab, or a CR), which trimming
+    // would take off and leave a folder that isn't there.
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
     let (top, common) = match lines.iter().position(|l| *l == NO_FORMAT) {
         // The top, the common dir as git writes it, and absolute: a git 2.31
         // or newer.
         None => {
             crate::run::new_enough();
-            (lines.first().copied(), lines.get(2).map(|c| c.trim().to_string()))
+            (lines.first().copied(), lines.get(2).map(|c| c.to_string()))
         }
         // A git before 2.31 (if it's new enough for Rift at all): the common
         // dir is the line before the option, relative to DIR (where git ran)
@@ -182,7 +185,7 @@ fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
         // repository) instead of failing.
         Some(at) => {
             crate::run::gate()?;
-            ((at == 2).then(|| lines[0]), at.checked_sub(1).map(|i| real_path(&dir.join(lines[i].trim())).display().to_string()))
+            ((at == 2).then(|| lines[0]), at.checked_sub(1).map(|i| real_path(&dir.join(lines[i])).display().to_string()))
         }
     };
     let Some(top) = top else {
@@ -190,7 +193,7 @@ fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
         return Err(Error::new(Code::GitFailed, "git rev-parse: fatal: this operation must be run in a work tree")
             .at(dir.display().to_string()));
     };
-    Ok(Some((PathBuf::from(top.trim()), common.unwrap_or_default())))
+    Ok(Some((PathBuf::from(top), common.unwrap_or_default())))
 }
 
 /// PATH (absolute) as git's own real path writes it, which is what
@@ -1216,6 +1219,26 @@ mod tests {
         // The name comes from the common dir, wherever the folder is.
         let (top, common) = where_of(answer("/x/repo\n../../.git\n--path-format=absolute\n../../.git\n"), sub).unwrap().unwrap();
         assert_eq!(repo_from(top, &common, "").name, "repo");
+    }
+
+    #[test]
+    fn where_a_folder_is_keeps_each_of_gits_lines_up_to_its_newline() {
+        // A folder's name may end in a space, a tab, a no-break space or a
+        // CR: the top and the common dir keep it, from every git, and a git
+        // dir elsewhere whose name ends so names the repository with it.
+        for end in [" ", "  ", "\t", "\u{a0}", "\r", " \r"] {
+            let top = format!("/x/repo{end}");
+            let want = Some((PathBuf::from(&top), format!("{top}/.git")));
+            let sub = PathBuf::from(format!("{top}/sub"));
+            assert_eq!(where_of(answer(&format!("{top}\n../.git\n{top}/.git\n")), &sub).unwrap(), want, "{end:?}");
+            assert_eq!(where_of(answer(&format!("{top}\n../.git\n{NO_FORMAT}\n../.git\n")), &sub).unwrap(), want, "{end:?}, before 2.31");
+            let store = format!("/x/store{end}");
+            for text in [format!("{top}\n{store}\n{store}\n"), format!("{top}\n{store}\n{NO_FORMAT}\n{store}\n")] {
+                let (t, common) = where_of(answer(&text), Path::new(&top)).unwrap().unwrap();
+                assert_eq!((t, repo_from(PathBuf::new(), &common, "").name), (PathBuf::from(&top), format!("store{end}")), "{end:?}");
+                assert_eq!(common, store, "{end:?}");
+            }
+        }
     }
 
     #[test]

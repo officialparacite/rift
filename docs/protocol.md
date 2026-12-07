@@ -178,7 +178,8 @@ apply nothing. `--check` changes nothing and only says whether it would land.
 ## When Rift says no
 
 Every refusal carries a code (`bad_message`, `apply_failed`, `not_a_repo`,
-`no_such_file`, `no_commit`, `bad_args`, `conflict`, `changed`, `old_git`), a
+`no_such_file`, `no_commit`, `no_folder`, `bad_args`, `conflict`, `changed`,
+`no_git`, `old_git`), a
 sentence and usually a line of help. In a
 terminal it is drawn the way rustc and nushell draw theirs, with the place in
 the message underlined; anywhere else it comes back as JSON:
@@ -191,6 +192,14 @@ the message underlined; anywhere else it comes back as JSON:
 
 (Rift's own answers, like this one, say what they are with `kind`: only the
 messages that travel between you, an agent and Rift go without it.)
+
+`no_folder` is a folder that isn't there, or isn't a folder: the `--root`
+given, or one git was to run in that has gone since (the repository's top,
+moved or deleted while Rift read it), named in the message ("no such
+folder: /x/api"). `no_git` is only ever git itself that can't be found. A
+folder's name may end in a space (or a tab): Rift reads each line git
+writes about where the repository is whole, up to its newline, so such a
+repository reads as any other.
 
 `old_git` is the whole run's refusal: the git Rift runs is older than 2.17,
 the oldest it works with (below, "Which git"), so every command that reads

@@ -580,6 +580,74 @@ try:
 
     ok("diff: removed and added lines that read like file headers stay lines", check_header_shaped_lines)
 
+    def check_odd_tops():
+        # A repository whose top folder's name ends in a space (or two, a tab,
+        # a no-break space, a CR) reads exactly as one whose name doesn't:
+        # git's lines are read up to their newline, nothing trimmed off them
+        # (trimmed, the top was a folder that isn't there).
+        dated = {**ENV, "GIT_AUTHOR_DATE": "2026-01-02T03:04:05Z", "GIT_COMMITTER_DATE": "2026-01-02T03:04:05Z"}
+        tops = os.path.join(TMP, "tops")
+        text = os.path.join(TMP, "tops-places.txt")
+        write(text, "a.txt:2 the second\nsub/b.txt:1 and the other\n")
+
+        def make(name, store=None):
+            r = os.path.join(tops, name)
+            os.makedirs(os.path.join(r, "sub"))
+            subprocess.run(["git", "init", "-q", "-b", "main", *([f"--separate-git-dir={store}"] if store else []), "."], cwd=r, env=ENV, check=True)
+            write(f"{r}/a.txt", "one\ntwo\nthree\n")
+            write(f"{r}/sub/b.txt", "b\n")
+            git(r, "add", "-A")
+            subprocess.run(["git", "commit", "-qm", "one"], cwd=r, env=dated, check=True)
+            write(f"{r}/a.txt", "one\nTWO\nthree\n")
+            write(f"{r}/c.txt", "new\n")
+            return r
+
+        def answers(r):
+            return [rift(*args) for args in (
+                ["scan", "--root", r], ["scan", "--root", f"{r}/sub"], ["scan", "--root", r, "--source", "todo"],
+                ["scan", "--root", r, "--source", "staged"], ["scan", "--root", r, "--source", "show", "--rev", "HEAD"],
+                ["diff", "--root", r, "--path", "a.txt"], ["diff", "--root", f"{r}/sub", "--path", "c.txt"],
+                ["diff", "--root", r, "--path", "sub/b.txt", "--source", "show", "--rev", "HEAD"],
+                ["show", "--root", r, "--path", "a.txt", "--lines", "2"], ["show", "--root", f"{r}/sub", "--path", "sub/b.txt"],
+                ["grep", "--root", r, "--find", "TWO"], ["places", "--root", r, "--text", text],
+                ["places", "--root", f"{r}/sub", "--text", text])]
+
+        plain = make("x")
+        want = answers(plain)
+        assert want[0]["roots"][0]["repo"]["name"] == "x" and [f["path"] for f in want[0]["roots"][0]["files"]] == ["a.txt", "c.txt"], want[0]
+        for end in [" ", "  ", "\t", "\u00a0", "\r"]:
+            r = make("x" + end)
+            real, real_plain = os.path.realpath(r), os.path.realpath(plain)
+
+            def as_plain(v):
+                if isinstance(v, dict):
+                    return {k: as_plain(x) for k, x in v.items()}
+                if isinstance(v, list):
+                    return [as_plain(x) for x in v]
+                if isinstance(v, str):
+                    return "x" if v == "x" + end else v.replace(real, real_plain).replace(r, plain)
+                return v
+
+            got = answers(r)
+            assert got[0]["roots"][0]["repo"]["top"] == real, (repr(end), got[0])
+            for g, w in zip(got, want):
+                assert as_plain(g) == w, (repr(end), g, w)
+            # Staged and taken back there, as git sees it.
+            staged = rift("stage", "--root", r, "--path", "a.txt")
+            assert git(r, "diff", "--cached", "--name-only") == "a.txt\n", repr(end)
+            rift("undo", "--root", r, "--undo", staged["undo"])
+            assert git(r, "diff", "--cached", "--name-only") == "", repr(end)
+        # A whole path through such a folder is a place too.
+        write(text, f"{tops}/x /sub/b.txt:1 by its whole path\n")
+        got = [(p["top"], p["file"], p["note"]) for p in rift("places", "--root", f"{tops}/x ", "--text", text)["places"]]
+        assert got == [(os.path.realpath(f"{tops}/x "), "sub/b.txt", "by its whole path")], got
+        # A git dir elsewhere whose name ends in a space names the repository
+        # with it.
+        sep = make("sep", store=os.path.join(tops, "store "))
+        assert one_root("--root", sep)["repo"]["name"] == "store ", one_root("--root", sep)["repo"]
+
+    ok("a repository whose top folder's name ends in a space (or a tab, a no-break space, a CR) reads as any other: every view, its places, staging and undo", check_odd_tops)
+
     # ---------------------------------------------------------------- folders that aren't repos
     def check_plain_folder():
         plain = os.path.join(TMP, "plain")
@@ -666,6 +734,60 @@ try:
                 assert out["roots"][0]["error"]["code"] == "no_folder", out
 
     ok("every refusal comes back with a code the panel can act on", check_errors)
+
+    def check_gone_folder():
+        # A folder that isn't there when git is to run in it (gone since rift
+        # found it, or a top git named that isn't there, as the stand-in git
+        # here names one) is no_folder, said of that folder, and nothing is
+        # written; only a git that can't be found is no_git.
+        r = os.path.join(TMP, "gone-top")
+        os.makedirs(r)
+        git(r, "init", "-q", "-b", "main", ".")
+        write(f"{r}/a.txt", "one\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "one")
+        write(f"{r}/a.txt", "ONE\n")
+        bin_dir = os.path.join(TMP, "gone-git")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "git"), "w") as fh:
+            fh.write(f"#!{sys.executable}\n" + (
+                "import os, subprocess, sys\n"
+                "r = subprocess.run([os.environ['RIFT_TEST_REAL_GIT'], *sys.argv[1:]], capture_output=True)\n"
+                "out = r.stdout\n"
+                "if r.returncode == 0 and 'rev-parse' in sys.argv and '--show-toplevel' in sys.argv:\n"
+                "    top, nl, rest = out.partition(b'\\n')\n"
+                "    out = top + b'-gone' + nl + rest\n"
+                "sys.stdout.buffer.write(out)\n"
+                "sys.stderr.buffer.write(r.stderr)\n"
+                "sys.exit(r.returncode)\n"))
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        env = {**ENV, "PATH": bin_dir + os.pathsep + ENV["PATH"], "RIFT_TEST_REAL_GIT": shutil.which("git", path=ENV.get("PATH"))}
+        patch = os.path.join(TMP, "gone.diff")
+        write(patch, "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-ONE\n+one\n")
+        gone = os.path.realpath(r) + "-gone"
+
+        def run(*args):
+            res = subprocess.run([BIN, *args], env=env, capture_output=True, text=True)
+            return res.returncode, json.loads(res.stdout)
+
+        code, out = run("scan", "--root", r)
+        err = out["roots"][0]["error"]
+        assert (code, err["code"], err["message"], err["help"]) == (0, "no_folder", f"no such folder: {gone}", None), out
+        for args in (["diff", "--root", r, "--path", "a.txt"], ["stage", "--root", r, "--path", "a.txt"],
+                     ["discard", "--root", r, "--path", "a.txt"], ["grep", "--root", r, "--find", "ONE"],
+                     ["apply", "--root", r, "--patch", patch], ["apply", "--root", r, "--patch", patch, "--check"]):
+            code, out = run(*args)
+            assert (code, out["code"], out["message"]) == (1, "no_folder", f"no such folder: {gone}"), (args, out)
+        assert git(r, "status", "--porcelain") == " M a.txt\n" and open(f"{r}/a.txt").read() == "ONE\n", "nothing written"
+        # No git to run: no_git, as ever.
+        lost = {**ENV, "PATH": os.path.join(TMP, "no-such-bin")}
+        for args in (["scan", "--root", r], ["diff", "--root", r, "--path", "a.txt"]):
+            res = subprocess.run([BIN, *args], env=lost, capture_output=True, text=True)
+            out = json.loads(res.stdout)
+            out = out["roots"][0]["error"] if out["kind"] == "scan" else out
+            assert (out["code"], out["message"]) == ("no_git", "git isn't installed, or isn't on PATH"), (args, out)
+
+    ok("a folder that isn't there when git is to run in it is no_folder, said of that folder, and nothing is written; only a git that can't be found is no_git", check_gone_folder)
 
     def check_terminal_errors():
         # In a terminal the same failure is drawn the way rustc and nushell
