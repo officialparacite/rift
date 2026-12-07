@@ -370,7 +370,10 @@ A place is kept only when that file is in one of the `--root` folders (a
 whole path inside one is fine); a name may have a colon in it
 (`odd:name.ts:12`) or spaces (`my file.ts:12`: the words before a name are
 tried as part of it, up to three). The rest of its line is its note, so
-`- src/app.ts:12 — off by one` is line 12 with the note "off by one". Times
+`- src/app.ts:12 — off by one` is line 12 with the note "off by one": the
+marks and brackets around the place are left out, but a bracket the note
+itself opens and closes stays, so `at Object.<anonymous> (src/x.js:12:5)`
+has the note "at Object.<anonymous>". Times
 (`10:30`), addresses (`localhost:8080`), links (`https://…`), Windows paths
 (`C:\x\y.ts:12`) and words before a colon aren't places. The same place
 named twice is one; a line past the file's end is kept as written, and

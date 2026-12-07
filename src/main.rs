@@ -1313,15 +1313,47 @@ fn note_of(line: &str, found: &[Spot]) -> Value {
     }
     let rest = rest.replace("``", "").replace(" ,", ",").replace(" .", ".");
     // Markdown's list marks, the dashes and colons that join a place to its
-    // words, and the backticks and brackets left around it.
+    // words, and the backticks and brackets left around it; but a bracket
+    // at the end that closes one the note opened is the note's own
+    // (`at Object.<anonymous>`, `(twice)`).
     let junk = |c: char| c.is_whitespace() || "-*\u{2014}\u{2013}:`()[]<>,;|#".contains(c);
-    let clean = rest.trim_matches(junk);
+    let clean = trim_end_but_brackets(rest.trim_start_matches(junk), &junk);
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",");
     if clean.is_empty() {
         Value::Null
     } else {
         Value::from(clean)
     }
+}
+
+/// TEXT without the JUNK at its end, but for a closing bracket (`)`, `]`,
+/// `>`) that closes one opened before the end's junk, so with words between
+/// them: that one is part of what the text says (a stack frame's `at
+/// Object.<anonymous>`, a remark's `(twice)`). A pair with nothing in it,
+/// or junk alone, is junk too. Brackets pair up as they nest, each kind on
+/// its own, from the start of TEXT (one pass, however long the line).
+fn trim_end_but_brackets<'a>(text: &'a str, junk: &dyn Fn(char) -> bool) -> &'a str {
+    let Some((last, c)) = text.char_indices().rev().find(|&(_, c)| !junk(c)) else { return "" };
+    let words_end = last + c.len_utf8();
+    let mut opened: [Vec<usize>; 3] = Default::default();
+    let mut end = words_end;
+    for (i, c) in text.char_indices() {
+        let (kind, opens) = match c {
+            '(' => (0, true),
+            ')' => (0, false),
+            '[' => (1, true),
+            ']' => (1, false),
+            '<' => (2, true),
+            '>' => (2, false),
+            _ => continue,
+        };
+        if opens {
+            opened[kind].push(i);
+        } else if opened[kind].pop().is_some_and(|at| at < words_end) && i >= words_end {
+            end = i + 1;
+        }
+    }
+    &text[..end]
 }
 
 /// Which folder holds FILE, and its path inside that folder's top. A path
@@ -1460,6 +1492,43 @@ mod tests {
         assert_eq!(note("src/lib.rs:44"), Value::Null);
         assert_eq!(note("app.ts(12,5): error TS2322: x is unused"), Value::from("error TS2322: x is unused"));
         assert_eq!(note("    at f (src/x.js:12:5)"), Value::from("at f"));
+    }
+
+    #[test]
+    fn a_note_keeps_a_bracket_at_its_end_that_closes_one_it_opened() {
+        let note = |line: &str| {
+            let found: Vec<Spot> = spots(line).into_iter().map(|s| Spot { names: vec![s.names.last().unwrap().clone()], ..s }).collect();
+            note_of(line, &found)
+        };
+        // A stack frame's name, a remark in brackets, a call, a type: the
+        // bracket that closes them is the note's own.
+        assert_eq!(note("    at Object.<anonymous> (src/app.js:20:5)"), Value::from("at Object.<anonymous>"));
+        assert_eq!(note("    at new Foo (src/app.js:20:5)"), Value::from("at new Foo"));
+        assert_eq!(note("app.ts:12: the x is unused (twice)"), Value::from("the x is unused (twice)"));
+        assert_eq!(note("app.ts:12 see [the docs]"), Value::from("see [the docs]"));
+        assert_eq!(note("app.ts:12 calls f(g(x))"), Value::from("calls f(g(x))"));
+        assert_eq!(note("app.ts:12 returns Map<K, V> \u{2014}"), Value::from("returns Map<K, V>"));
+        assert_eq!(note("app.ts:12 a (b (c)"), Value::from("a (b (c)"));
+        assert_eq!(note("app.ts:12 see <b>x</b>"), Value::from("see <b>x</b>"));
+        // The brackets left around a place, a pair with nothing in it, one
+        // with junk alone, one that opens nothing, and a note wrapped whole
+        // are trimmed as before.
+        assert_eq!(note("    at f (src/x.js:12:5)"), Value::from("at f"));
+        assert_eq!(note("    at f (x) (src/x.js:12:5)"), Value::from("at f (x)"));
+        assert_eq!(note("(see) app.ts:12"), Value::from("see"));
+        assert_eq!(note("(app.ts:12 is wrong)"), Value::from("is wrong"));
+        assert_eq!(note("<app.ts:12>"), Value::Null);
+        assert_eq!(note("[app.ts:12] ()"), Value::Null);
+        assert_eq!(note("app.ts:12 x (-)"), Value::from("x"));
+        assert_eq!(note("app.ts:12 x)"), Value::from("x"));
+        assert_eq!(note("app.ts:12 a > b >"), Value::from("a > b"));
+        assert_eq!(note("app.ts:12 ends ("), Value::from("ends"));
+        assert_eq!(note("app.ts:12 a <- b"), Value::from("a <- b"));
+        // One pass, however long the line.
+        let deep = format!("app.ts:12 f{}x{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert_eq!(note(&deep), Value::from(&deep["app.ts:12 ".len()..]));
+        let stray = format!("app.ts:12 x{}", ")".repeat(200_000));
+        assert_eq!(note(&stray), Value::from("x"));
     }
 }
 

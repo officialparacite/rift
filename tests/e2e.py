@@ -2211,6 +2211,38 @@ try:
 
     ok("places: compiler and stack-trace forms, names with spaces or colons, addresses and Windows paths left out", check_places_text)
 
+    def check_places_note_brackets():
+        # A bracket at a note's end that closes one the note opened is the
+        # note's own: Node's frame names (at Object.<anonymous>), a remark in
+        # brackets. The brackets around a place, a pair with nothing in it
+        # and a note in brackets whole are left out as before.
+        r = review_repo("places-brackets")
+        write(f"{r}/src/app.js", "".join(f"line {i}\n" for i in range(1, 9)))
+        text = os.path.join(TMP2, "brackets.txt")
+        write(text, (
+            "    at Object.<anonymous> (src/app.js:1:5)\n"
+            "    at new Server (src/app.js:2:9)\n"
+            "    at f (src/app.js:3:1)\n"
+            "src/app.js:4: the x is unused (twice)\n"
+            "src/app.js:5 see [the docs] \u2014\n"
+            "src/app.js:6 returns Map<K, V>\n"
+            "(see) src/app.js:7\n"
+            "(src/app.js:8 is wrong)\n"
+        ))
+        got = [(p["file"], p["lines"][0], p["note"]) for p in rift("places", "--root", r, "--text", text)["places"]]
+        assert got == [
+            ("src/app.js", 1, "at Object.<anonymous>"),
+            ("src/app.js", 2, "at new Server"),
+            ("src/app.js", 3, "at f"),
+            ("src/app.js", 4, "the x is unused (twice)"),
+            ("src/app.js", 5, "see [the docs]"),
+            ("src/app.js", 6, "returns Map<K, V>"),
+            ("src/app.js", 7, "see"),
+            ("src/app.js", 8, "is wrong"),
+        ], got
+
+    ok("places: a note keeps a bracket at its end that closes one it opened (at Object.<anonymous>, (twice)); the brackets around a place stay out", check_places_note_brackets)
+
     def check_refusals():
         write(os.path.join(TMP2, "empty.diff"), "\n")
         assert rift("patch", "--root", repo, "--patch", os.path.join(TMP2, "empty.diff"), code=1)["code"] == "bad_message"
