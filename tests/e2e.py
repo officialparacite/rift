@@ -669,6 +669,29 @@ try:
 
     ok("a folder that isn't a repository: no repo, no files, no error", check_plain_folder)
 
+    def check_gone_worktree():
+        # A linked worktree whose repository was deleted: its .git file names
+        # a git folder that isn't there any more. git 2.56 and newer say
+        # "gitfile does not point to a valid repository", older gits "not a
+        # git repository: <that folder>": either way a folder in no
+        # repository, as a plain one is, whatever the git.
+        main = os.path.join(TMP, "gone-main")
+        os.makedirs(main)
+        git(main, "init", "-q", "-b", "main", ".")
+        write(f"{main}/a.txt", "one\n")
+        git(main, "add", "-A")
+        git(main, "commit", "-qm", "one")
+        wt = os.path.join(TMP, "gone-wt")
+        git(main, "worktree", "add", "-q", "--detach", wt)
+        write(f"{wt}/a.txt", "ONE\n")
+        shutil.rmtree(main)
+        root = one_root("--root", wt)
+        assert root["ok"] and root["repo"] is None and root["files"] == [] and root["error"] is None, root
+        out = rift("diff", "--root", wt, "--path", "a.txt", code=1)
+        assert out["kind"] == "error" and out["code"] == "not_a_repo", out
+
+    ok("a worktree whose repository was deleted: a folder in no repository, whatever git's words (no repo, no files, no error)", check_gone_worktree)
+
     def check_many_roots():
         plain = os.path.join(TMP, "plain")
         out = rift("scan", "--root", repo, "--root", plain, "--root", os.path.join(TMP, "nope"))

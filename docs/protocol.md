@@ -199,7 +199,11 @@ moved or deleted while Rift read it), named in the message ("no such
 folder: /x/api"). `no_git` is only ever git itself that can't be found. A
 folder's name may end in a space (or a tab): Rift reads each line git
 writes about where the repository is whole, up to its newline, so such a
-repository reads as any other.
+repository reads as any other. A worktree whose repository was deleted (its
+`.git` file names a git folder that isn't there) is a folder in no
+repository, as any other is, whatever git's words for it ("gitfile does not
+point to a valid repository" from git 2.56 on, "not a git repository"
+before): no refusal.
 
 `old_git` is the whole run's refusal: the git Rift runs is older than 2.17,
 the oldest it works with (below, "Which git"), so every command that reads

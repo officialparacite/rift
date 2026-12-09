@@ -153,11 +153,17 @@ fn where_of(out: Result<Out>, dir: &Path) -> Result<Option<(PathBuf, String)>> {
     if !out.ok() {
         // "not a git repository", or on a folder of its own filesystem
         // (Linux's /tmp is one) "not a git repository (or any parent up to
-        // mount point /tmp)" with "Stopping at filesystem boundary" under it:
-        // either way, no repository, which isn't an error (and nothing of
-        // git's to use).
+        // mount point /tmp)" with "Stopping at filesystem boundary" under it,
+        // or a .git file that names a git folder that isn't one (a worktree
+        // whose repository was deleted: git 2.56 and newer say "gitfile does
+        // not point to a valid repository", older gits "not a git repository:
+        // <that git folder>"): either way, no repository, which isn't an
+        // error (and nothing of git's to use).
         let all = out.err.to_lowercase();
-        if all.contains("not a git repository") || all.contains("stopping at filesystem boundary") {
+        if all.contains("not a git repository")
+            || all.contains("stopping at filesystem boundary")
+            || all.contains("gitfile does not point to a valid repository")
+        {
             return Ok(None);
         }
         // Anything else may be a git too old to know an option (before 2.15,
@@ -1216,6 +1222,17 @@ mod tests {
         // No repository at all is no error.
         let not = Out { code: 128, out: Vec::new(), err: "fatal: not a git repository (or any of the parent directories): .git\n".into() };
         assert_eq!(where_of(Ok(not), sub).unwrap(), None);
+        // Nor is a worktree whose repository was deleted (its .git file names
+        // a git folder that isn't one), as each git says it: 2.56 and newer,
+        // 2.17 to 2.45, and Apple's 2.54.
+        for said in [
+            "fatal: gitfile does not point to a valid repository: /x/wt/.git\n",
+            "fatal: not a git repository: /x/repo/.git/worktrees/wt\n",
+            "fatal: not a git repository: (null)\n",
+        ] {
+            let gone = Out { code: 128, out: Vec::new(), err: said.into() };
+            assert_eq!(where_of(Ok(gone), Path::new("/x/wt")).unwrap(), None, "{said}");
+        }
         // The name comes from the common dir, wherever the folder is.
         let (top, common) = where_of(answer("/x/repo\n../../.git\n--path-format=absolute\n../../.git\n"), sub).unwrap().unwrap();
         assert_eq!(repo_from(top, &common, "").name, "repo");
